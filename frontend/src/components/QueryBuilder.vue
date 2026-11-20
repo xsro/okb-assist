@@ -2,7 +2,7 @@
   <div v-if="visible" class="qb-overlay" @click.self="close">
     <div class="qb-modal">
       <div class="qb-header">
-        <h3>🔧 高级搜索（Web of Science 风格）</h3>
+        <h3>🔧 高级搜索与显示设置（Web of Science 风格）</h3>
         <button class="qb-close" @click="close" title="关闭">×</button>
       </div>
 
@@ -30,6 +30,19 @@
             <line x1="15" y1="3" x2="15" y2="21"/>
           </svg>
           列管理
+        </button>
+        <button
+          class="qb-tab"
+          :class="{ active: activeTab === 'actions' }"
+          @click="activeTab = 'actions'"
+        >
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1"/>
+            <rect x="14" y="3" width="7" height="7" rx="1"/>
+            <rect x="3" y="14" width="7" height="7" rx="1"/>
+            <rect x="14" y="14" width="7" height="7" rx="1"/>
+          </svg>
+          按钮管理
         </button>
       </div>
 
@@ -164,6 +177,27 @@
         </div>
       </div>
 
+      <!-- 操作按钮管理面板 -->
+      <div v-show="activeTab === 'actions'" class="qb-body qb-body-columns">
+        <div class="qb-section">
+          <label class="qb-label">操作按钮</label>
+          <p class="qb-hint">勾选需要在文献列表「操作」列显示的按钮（权限限制不受影响：管理仅 admin 可见，无 DOI 时不显示 DOI 按钮）</p>
+          <div class="qb-col-list">
+            <div v-for="act in allActions" :key="act.key" class="qb-col-item">
+              <label>
+                <input
+                  type="checkbox"
+                  :checked="visibleActions[act.key]"
+                  @change="toggleAction(act.key)"
+                />
+                <span class="qb-col-label">{{ act.label }}</span>
+                <span class="qb-col-always">{{ act.hint }}</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="qb-footer">
         <template v-if="activeTab === 'search'">
           <button class="btn btn-primary" :disabled="!!error" @click="apply">✅ 应用搜索</button>
@@ -190,13 +224,23 @@ interface ColumnDef {
   always?: boolean
 }
 
+/** 操作按钮定义（与列定义同形，label 是按钮文字，hint 是右侧说明） */
+interface ActionDef {
+  key: string
+  label: string
+  hint?: string
+}
+
 defineProps<{
   allColumns: ColumnDef[]
   visibleColumns: Record<string, boolean>
   toggleColumn: (key: string) => void
+  allActions: ActionDef[]
+  visibleActions: Record<string, boolean>
+  toggleAction: (key: string) => void
 }>()
 
-const activeTab = ref<'search' | 'columns'>('search')
+const activeTab = ref<'search' | 'columns' | 'actions'>('search')
 const visible = ref(false)
 /** 检索式草稿（唯一状态，不再维护一堆表单字段） */
 const draft = ref('')
@@ -345,6 +389,9 @@ defineExpose({ show })
   border-bottom: 1px solid var(--border, #e0e0e0);
   padding: 0 20px;
   gap: 0;
+  /* 三个选项卡在小屏放不下时横向滚动，不挤压文字 */
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .qb-tab {

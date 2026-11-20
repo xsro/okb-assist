@@ -122,26 +122,44 @@
           <td v-if="visibleColumns.updated_at" class="col-date">{{ formatDate(doc.updated_at) }}</td>
           <td v-if="visibleColumns.operations" class="col-actions">
             <a
+              v-if="visibleActions.pdf"
               href="#"
               @click.prevent="openPdf(doc.id)"
               class="btn btn-sm btn-outline"
               title="查看 PDF"
             >PDF</a>
             <router-link
+              v-if="visibleActions.markdown"
               :to="{ name: 'markdown', params: { id: doc.id } }"
               class="btn btn-sm btn-outline"
               title="查看 Markdown"
             >MD</router-link>
             <a
-              v-if="doiUrl(doc.doi)"
+              v-if="visibleActions.doi && doiUrl(doc.doi)"
               :href="doiUrl(doc.doi)"
               target="_blank"
               rel="noopener noreferrer"
               class="btn btn-sm btn-outline"
               :title="`在 doi.org 打开：${doc.doi}`"
             >DOI</a>
+            <button
+              v-if="visibleActions.cite_bibtex"
+              type="button"
+              class="btn btn-sm btn-outline"
+              :disabled="copyingKey === `${doc.id}:bibtex`"
+              title="复制 BibTeX 引用条目"
+              @click="copyCitation(doc, 'bibtex')"
+            >{{ copyingKey === `${doc.id}:bibtex` ? '…' : 'Bib' }}</button>
+            <button
+              v-if="visibleActions.cite_gbt7714"
+              type="button"
+              class="btn btn-sm btn-outline"
+              :disabled="copyingKey === `${doc.id}:gbt7714`"
+              title="复制 GB/T 7714 引用条目"
+              @click="copyCitation(doc, 'gbt7714')"
+            >{{ copyingKey === `${doc.id}:gbt7714` ? '…' : 'GB' }}</button>
             <router-link
-              v-if="tokenStore.canAdmin"
+              v-if="visibleActions.manage && tokenStore.canAdmin"
               :to="{ name: 'docManage', params: { id: doc.id } }"
               class="btn btn-sm btn-outline"
               title="管理文档"
@@ -187,26 +205,44 @@
         </div>
         <div class="doc-card-actions">
           <a
+            v-if="visibleActions.pdf"
             href="#"
             @click.prevent="openPdf(doc.id)"
             class="btn btn-sm btn-outline"
             title="查看 PDF"
           >PDF</a>
           <router-link
+            v-if="visibleActions.markdown"
             :to="{ name: 'markdown', params: { id: doc.id } }"
             class="btn btn-sm btn-outline"
             title="查看 Markdown"
           >MD</router-link>
           <a
-            v-if="doiUrl(doc.doi)"
+            v-if="visibleActions.doi && doiUrl(doc.doi)"
             :href="doiUrl(doc.doi)"
             target="_blank"
             rel="noopener noreferrer"
             class="btn btn-sm btn-outline"
             :title="`在 doi.org 打开：${doc.doi}`"
           >DOI</a>
+          <button
+            v-if="visibleActions.cite_bibtex"
+            type="button"
+            class="btn btn-sm btn-outline"
+            :disabled="copyingKey === `${doc.id}:bibtex`"
+            title="复制 BibTeX 引用条目"
+            @click="copyCitation(doc, 'bibtex')"
+          >{{ copyingKey === `${doc.id}:bibtex` ? '…' : 'Bib' }}</button>
+          <button
+            v-if="visibleActions.cite_gbt7714"
+            type="button"
+            class="btn btn-sm btn-outline"
+            :disabled="copyingKey === `${doc.id}:gbt7714`"
+            title="复制 GB/T 7714 引用条目"
+            @click="copyCitation(doc, 'gbt7714')"
+          >{{ copyingKey === `${doc.id}:gbt7714` ? '…' : 'GB' }}</button>
           <router-link
-            v-if="tokenStore.canAdmin"
+            v-if="visibleActions.manage && tokenStore.canAdmin"
             :to="{ name: 'docManage', params: { id: doc.id } }"
             class="btn btn-sm btn-outline"
             title="管理文档"
@@ -241,6 +277,9 @@
         :all-columns="allColumns"
         :visible-columns="visibleColumns"
         :toggle-column="toggleColumn"
+        :all-actions="allActions"
+        :visible-actions="visibleActions"
+        :toggle-action="toggleAction"
       />
     </ErrorBoundary>
   </div>
@@ -249,7 +288,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
-import { listDocuments, searchInfo, getFileAlias } from '@/api/documents'
+import { listDocuments, searchInfo, getFileAlias, getCitation } from '@/api/documents'
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
 import { useResponsive } from '@/composables/useResponsive'
@@ -259,7 +298,7 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import QueryBuilder from '@/components/QueryBuilder.vue'
 import ErrorBoundary from '@/components/ErrorBoundary.vue'
 import { docTypeLabel } from '@/utils/docType'
-import type { Document } from '@/types/document'
+import type { CitationFormat, Document } from '@/types/document'
 import {
   parseWosQuery,
   highlightWosQuery
@@ -267,7 +306,7 @@ import {
 
 const router = useRouter()
 const route = useRoute()
-const { showError } = useToast()
+const { showError, showSuccess } = useToast()
 const { requireToken } = useRequireToken()
 const tokenStore = useTokenStore()
 const { isMobile } = useResponsive()
@@ -291,6 +330,98 @@ async function openPdf(id: number) {
     window.open(url, '_blank')
   } catch (e) {
     showError('获取 PDF 链接失败')
+  }
+}
+
+// ── 操作按钮管理 ────────────────────────────────────────
+//
+// 与列管理一样存在 localStorage，只控制「按钮显示与否」，不改变权限判定：
+// 例如「管理」按钮即便勾上也只有 admin 才会渲染，PDF/MD 仍照旧可点。
+const ACTION_STORAGE_KEY = 'okb-assist-action-visibility'
+
+interface ActionDef {
+  key: string
+  label: string
+  hint: string
+}
+
+const allActions: ActionDef[] = [
+  { key: 'pdf', label: 'PDF', hint: '查看 PDF' },
+  { key: 'markdown', label: 'MD', hint: '查看 Markdown' },
+  { key: 'doi', label: 'DOI', hint: '在 doi.org 打开（无 DOI 时不显示）' },
+  { key: 'cite_bibtex', label: 'Bib', hint: '复制 BibTeX 引用条目' },
+  { key: 'cite_gbt7714', label: 'GB', hint: '复制 GB/T 7714 引用条目' },
+  { key: 'manage', label: '管理', hint: '管理文档（仅管理员）' },
+]
+
+const DEFAULT_ACTIONS: Record<string, boolean> = {
+  pdf: true, markdown: true, doi: true,
+  cite_bibtex: true, cite_gbt7714: true, manage: true,
+}
+
+function loadActionVisibility(): Record<string, boolean> {
+  try {
+    const saved = localStorage.getItem(ACTION_STORAGE_KEY)
+    if (saved) return { ...DEFAULT_ACTIONS, ...JSON.parse(saved) }
+  } catch { /* ignore */ }
+  return { ...DEFAULT_ACTIONS }
+}
+
+const visibleActions = ref<Record<string, boolean>>(loadActionVisibility())
+
+function toggleAction(key: string) {
+  visibleActions.value[key] = !visibleActions.value[key]
+  localStorage.setItem(ACTION_STORAGE_KEY, JSON.stringify(visibleActions.value))
+}
+
+/** 正在生成/复制的条目（`<文档ID>:<格式>`），用于按钮禁用与占位文案 */
+const copyingKey = ref('')
+
+/** 剪贴板写入：优先 Clipboard API，非安全上下文（http / 旧浏览器）退化为临时 textarea + execCommand */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch { /* 继续走兜底 */ }
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.top = '-1000px'
+    document.body.appendChild(textarea)
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 复制引用条目：按需向后端要一份（不缓存），生成失败/剪贴板不可用时提示原因。
+ * source 固定 auto：有 Crossref 记录用 Crossref，否则退化为库内元数据。
+ */
+async function copyCitation(doc: Document, format: CitationFormat) {
+  const key = `${doc.id}:${format}`
+  if (copyingKey.value) return
+  copyingKey.value = key
+  try {
+    const res = await getCitation(doc.id, format, 'auto')
+    const ok = await copyText(res.content)
+    if (!ok) {
+      showError('复制失败：当前浏览器不允许写入剪贴板')
+      return
+    }
+    showSuccess(format === 'bibtex' ? '已复制 BibTeX 引用条目' : '已复制 GB/T 7714 引用条目')
+  } catch (e) {
+    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+    showError(detail || '引用条目生成失败')
+  } finally {
+    copyingKey.value = ''
   }
 }
 
@@ -536,7 +667,8 @@ function formatDate(iso: string): string {
 .col-actions {
   display: flex;
   gap: 4px;
-  flex-wrap: nowrap;
+  /* 按钮可管理后最多 6 个，窄屏允许换行，避免撑宽表格 */
+  flex-wrap: wrap;
 }
 .col-actions .btn {
   flex-shrink: 0;
