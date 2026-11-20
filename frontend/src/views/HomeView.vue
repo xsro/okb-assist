@@ -132,6 +132,14 @@
               class="btn btn-sm btn-outline"
               title="查看 Markdown"
             >MD</router-link>
+            <a
+              v-if="doiUrl(doc.doi)"
+              :href="doiUrl(doc.doi)"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-sm btn-outline"
+              :title="`在 doi.org 打开：${doc.doi}`"
+            >DOI</a>
             <router-link
               v-if="tokenStore.canAdmin"
               :to="{ name: 'docManage', params: { id: doc.id } }"
@@ -189,6 +197,14 @@
             class="btn btn-sm btn-outline"
             title="查看 Markdown"
           >MD</router-link>
+          <a
+            v-if="doiUrl(doc.doi)"
+            :href="doiUrl(doc.doi)"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-sm btn-outline"
+            :title="`在 doi.org 打开：${doc.doi}`"
+          >DOI</a>
           <router-link
             v-if="tokenStore.canAdmin"
             :to="{ name: 'docManage', params: { id: doc.id } }"
@@ -255,6 +271,18 @@ const { showError } = useToast()
 const { requireToken } = useRequireToken()
 const tokenStore = useTokenStore()
 const { isMobile } = useResponsive()
+
+/**
+ * 由文献 DOI 生成 doi.org 链接；没有 DOI 时返回空串（按钮不渲染）。
+ * DOI 常被存成 `https://doi.org/…` / `doi:…` 形式，先剥前缀再拼，避免出现 `doi.org/https://doi.org/…`。
+ */
+function doiUrl(doi?: string | null): string {
+  const bare = String(doi ?? '')
+    .trim()
+    .replace(/^https?:\/\/(dx\.)?doi\.org\//i, '')
+    .replace(/^doi:\s*/i, '')
+  return bare ? `https://doi.org/${encodeURI(bare)}` : ''
+}
 
 /** 通过临时别名在新标签页打开 PDF（免 token） */
 async function openPdf(id: number) {
