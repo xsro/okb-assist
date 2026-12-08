@@ -17,8 +17,9 @@
 #   OKB_SYSTEM_JSON  system.json 路径         默认 ~/.okb/system.json
 #   OKB_BIN          后端可执行文件           默认 ~/.okb/versions/latest/okb-assist
 #   OKB_BASE_URL     后端地址                 默认 http://127.0.0.1:5001
-#   OKB_DEVICE       分区设备                 默认按卷标自动探测（blkid -L CCSICC）
+#   OKB_DEVICE       分区设备                 默认按卷标自动探测（blkid -o device -t LABEL=CCSICC）
 #   OKB_MOUNT_POINT  挂载点                   默认从 pdf_path 推出 /media/<用户>/<卷标>
+#   OKB_LABEL        分区卷标                 默认取挂载点最后一段（即 CCSICC）
 #   OKB_TOKEN        管理员会话/API 令牌      给了解析后的维护任务直接用它，不再要求密码
 #   OKB_USERNAME     管理员用户名             默认 admin
 #   OKB_PASSWORD     管理员密码               不给就在终端提示输入
@@ -183,32 +184,54 @@ else
   if [ -n "$MOUNT_POINT" ] && mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
     ok "已挂载: $MOUNT_POINT（$(findmnt -no SOURCE,FSTYPE -T "$MOUNT_POINT" 2>/dev/null)）"
   else
-    [ -n "$MOUNT_POINT" ] || MOUNT_POINT="/media/$(id -un)/CCSICC"
+    LABEL="${OKB_LABEL:-$(basename "${MOUNT_POINT:-CCSICC}")}"
+    [ -n "$MOUNT_POINT" ] || MOUNT_POINT="/media/$(id -un)/$LABEL"
     DEV="${OKB_DEVICE:-}"
+    # 只按卷标定位设备。**不要**再退回「挑第一个 /dev/sdX1」：盘没插好时会挑到别的分区
+    # （实测：卷标 CCSICC 的盘没识别到，结果挂了块旧系统盘的 300M vfat 引导分区）
     if [ -z "$DEV" ] && command -v blkid >/dev/null 2>&1; then
-      DEV="$(blkid -L "$(basename "$MOUNT_POINT")" 2>/dev/null || true)"
+      DEV="$(blkid -o device -t "LABEL=$LABEL" 2>/dev/null | head -1 || true)"
     fi
     if [ -z "$DEV" ]; then
-      for cand in /dev/sda1 /dev/sdb1 /dev/sdc1; do
-        [ -b "$cand" ] && { DEV="$cand"; break; }
-      done
+      printf '  当前块设备：\n' >&2
+      lsblk -o NAME,SIZE,LABEL,FSTYPE,MOUNTPOINT 2>/dev/null | sed 's/^/    /' >&2 || true
+      die "找不到卷标为 $LABEL 的分区（盘没插好 / 卷标不对？）。可显式指定 OKB_DEVICE=/dev/sdXN 或 OKB_LABEL=xxx 重跑"
     fi
-    [ -n "$DEV" ] || die "找不到分区设备（盘没插好？）：$MOUNT_POINT"
-    info "设备 $DEV → 挂载点 $MOUNT_POINT"
-    if command -v udisksctl >/dev/null 2>&1 && udisksctl mount -b "$DEV" 2>/dev/null; then
-      ok "udisksctl 挂载成功"
-    else
-      mkdir -p "$MOUNT_POINT" 2>/dev/null || true
+    info "设备 $DEV（LABEL=$LABEL）→ 挂载点 $MOUNT_POINT"
+
+    # udisks2 按卷标/UUID 自己决定挂载点（卷标为空时会落到 NO_LABEL / UUID），
+    # 因此挂完必须校验实际落点：不对就卸掉，改用 mount 挂到 $MOUNT_POINT
+    if command -v udisksctl >/dev/null 2>&1; then
+      udisksctl mount -b "$DEV" >/dev/null 2>&1 || true
+      actual="$(findmnt -no TARGET -S "$DEV" 2>/dev/null | head -1)"
+      if [ -n "$actual" ] && [ "$actual" != "$MOUNT_POINT" ]; then
+        warn "udisksctl 挂到了 $actual（由卷标决定路径），改挂到 $MOUNT_POINT"
+        udisksctl unmount -b "$DEV" >/dev/null 2>&1 || true
+      fi
+    fi
+
+    if ! mountpoint -q "$MOUNT_POINT" 2>/dev/null; then
+      FSTYPE="$(blkid -o value -s TYPE "$DEV" 2>/dev/null | head -1)"
+      FSTYPE="${FSTYPE:-auto}"
+      case "$FSTYPE" in
+        exfat|vfat|fat|ntfs*) MOPTS="uid=$(id -u),gid=$(id -g),fmask=0022,dmask=0022" ;;
+        *)                   MOPTS="" ;;
+      esac
+      [ -d "$MOUNT_POINT" ] || sudo -n mkdir -p "$MOUNT_POINT" 2>/dev/null \
+        || sudo mkdir -p "$MOUNT_POINT" || die "无法创建挂载点: $MOUNT_POINT"
       if sudo -n true 2>/dev/null; then
-        sudo mount -t exfat -o "uid=$(id -u),gid=$(id -g),fmask=0022,dmask=0022,iocharset=utf8" "$DEV" "$MOUNT_POINT" \
+        sudo mount -t "$FSTYPE" ${MOPTS:+-o "$MOPTS"} "$DEV" "$MOUNT_POINT" \
           || die "挂载失败: $DEV → $MOUNT_POINT"
       else
-        info "需要 sudo 权限挂载，请输入密码："
-        sudo mount -t exfat -o "uid=$(id -u),gid=$(id -g),fmask=0022,dmask=0022,iocharset=utf8" "$DEV" "$MOUNT_POINT" \
+        info "需要 sudo 权限把 $DEV 挂到 $MOUNT_POINT，请输入密码："
+        sudo mount -t "$FSTYPE" ${MOPTS:+-o "$MOPTS"} "$DEV" "$MOUNT_POINT" \
           || die "挂载失败: $DEV → $MOUNT_POINT"
       fi
-      ok "挂载成功"
     fi
+
+    mountpoint -q "$MOUNT_POINT" 2>/dev/null \
+      || die "挂载点未生效: $MOUNT_POINT（$DEV 当前挂在 $(findmnt -no TARGET -S "$DEV" 2>/dev/null | head -1 || echo '未挂载')）"
+    ok "已挂载: $MOUNT_POINT（$(findmnt -no SOURCE,FSTYPE -T "$MOUNT_POINT" 2>/dev/null)）"
   fi
 fi
 
@@ -222,8 +245,11 @@ if [ "$ONLY_MOUNT" -eq 1 ]; then
   else
     warn "没能从 pdf_path 推出挂载点；用 OKB_MOUNT_POINT=/media/<用户>/<卷标> 重跑可校验"
   fi
-  [ -d "$OKB_PDF_DIR" ] && ok "PDF 目录可见: $OKB_PDF_DIR" || warn "PDF 目录不可见: $OKB_PDF_DIR"
-  [ -d "$OKB_DRIVE" ] && ok "网盘目录可见: $OKB_DRIVE" || warn "网盘目录不可见: $OKB_DRIVE"
+  # 挂对了设备才看得到这些目录：看不到就说明挂的不是那块盘，必须报错而不是继续
+  [ -d "$OKB_PDF_DIR" ] && ok "PDF 目录可见: $OKB_PDF_DIR" \
+    || die "PDF 目录不可见: $OKB_PDF_DIR（挂上的可能不是数据盘）"
+  [ -d "$OKB_DRIVE" ] || die "网盘目录不可见: $OKB_DRIVE（挂上的可能不是数据盘）"
+  ok "网盘目录可见: $OKB_DRIVE"
   info "后端启动 / 同步文件事实 / 补哈希 / PDF 健康检查均已跳过"
   info "需要时再跑：scripts/okb-after-mount.sh --skip-mount"
   exit 0

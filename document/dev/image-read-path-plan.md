@@ -510,3 +510,78 @@ T1～T14 全部按计划落地（`reads_only_target_entry` / `index_built_once_p
 
 未改动（本次非目标，仍按 §9 需要时再议）：`images.zip` 写入布局、`Range`/`ETag`/`sendfile`、
 缓存击穿 single-flight、前端与路径模板。
+
+## 11. 运维工具：`scripts/zip-crlf-repair.py`（2026-11-20 新增）
+
+部署后发现 `images.zip` 大面积打不开（`Could not find EOCD`），排查结论是**文件在 8-14 那次批量
+导入时走过文本模式通道**：每处 `0x0D 0x0A` 被压成 `0x0A`，数据区每处少 1 字节，而中央目录/EOCD 里的
+偏移与 CRC 仍是原始值，于是 `cd_off + cd_size > eocd_pos`，`zip` crate 判定 EOCD 不存在。
+
+修复工具用「声明 CRC + 缺字节数」反解丢掉的 `0x0D` 位置（k=1 直接扫，k≥2 meet-in-the-middle），
+逐条目**比特级还原**后按原顺序（Stored）重建 zip（原子替换，默认留 `<zip>.crlf-orig` 备份）。
+
+### 11.1 命令
+
+```bash
+cd /home/orangepi/sys/okb-assist
+S=scripts/zip-crlf-repair.py
+ROOT=/media/orangepi/CCSICC/okb-knowledge/pdfs
+
+# 0) 自检（造包 → 人为 CRLF→LF → 修复 → 逐字节比对），改过脚本就跑一次
+uv run --no-project python $S --selftest
+
+# 1) 全库体检（只读，不解 CRC → 快）：缺字节分布 + 哪些文件受损
+uv run --no-project python $S --stats  $ROOT --progress 200 --report ~/.okb/zip-stats.jsonl
+
+# 2) 汇总（状态分布 / k 分布 / 缺得最多的文件 / 结构性异常）
+uv run --no-project python $S --summary ~/.okb/zip-stats.jsonl
+
+# 3) 修复（默认 dry-run；--write 落盘；逐文件跑）
+uv run --no-project python $S --repair $ROOT/2344 --write          # 单篇
+uv run --no-project python $S --repair $ROOT --write --progress 50 # 全库（慢，见下）
+
+# 4) 修复后复检（应全部 OK）
+uv run --no-project python $S --check $ROOT --progress 200
+```
+
+### 11.2 耗时与并发（OrangePi + 这块 U 盘实测）
+
+| 操作 | 单文件成本 | 全库（约 4 200 个） |
+|---|---|---|
+| `--stats` | ~0.2 s（读整个包 + 只解析结构） | ~15 min |
+| `--check`（只看尾 66 KB） | ~0.4–1.6 s（随机读慢） | ~30–90 min |
+| `--repair` 实际写盘 | k=1/2 秒级；k=3 ≈ 5 s；k=4 ≈ 10–20 s；k≥5 通常超预算被略过 | 约 1.5–2 h |
+
+多核并行（4 路，按目录名取模分片，各自写自己的日志）：
+
+```bash
+for shard in 0 1 2 3; do
+  nohup bash -c "ls -1 $ROOT | awk -v s=$shard 'NR%4==s' | while read d; do
+      uv run --no-project python scripts/zip-crlf-repair.py --repair $ROOT/\$d --write
+    done" > ~/.okb/zip-repair-shard$shard.log 2>&1 &
+done
+```
+
+### 11.3 结果语义
+
+- `OK`：本来就正常；`REPAIRABLE` / `PARTIAL`：能修（`PARTIAL` = 有条目在 `--budget` 内解不出来）；
+- `PARTIAL` 默认**略过**解不出的条目、其余照常写回（阅读页对它 404，与损坏时表现一致）；
+  `--strict` 则整体放弃。解不出的绝大多数是 k≥4 且丢字节集中在一侧的条目 —— 对那**一篇**
+  改用 `POST /assist/api/pipeline/reset/:id` 重新解析更划算；
+- 写回后 `zip_size`/mtime 变化会让 `image_cache` 自动失效，无需重启；要让 `documents.zip_size`
+  跟上，可对单篇 `GET /assist/api/documents/:id`（顺带 stat 回写）或跑
+  `POST /assist/api/admin/sync-file-sizes?only_missing=0`；
+- 回滚：每个被改写的包旁边都有 `<zip>.crlf-orig`，`mv` 回去即可；确认无误后
+  `find $ROOT -name '*.crlf-orig' -delete` 清理。
+
+### 11.4 实测样本（1000–1186 段区间，186 个包）
+
+```
+状态分布：CRLF=183，CORRUPT=3
+受损文件 186 个；涉及条目 13 159；缺字节合计 2 206；需求解条目 1 697
+k 分布：k=1: 1413，k=2: 180，k=3: 60，k=4: 20，k=5: 7，k=6: 5，k=7: 1，k=8: 5，k=9: 2，k=10: 2，k=11: 1，k=12: 1
+k>=4 的条目 44 条
+```
+
+> 该损坏与应用代码无关：旧实现把解析失败静默成 `404 图片不存在`，本计划的改动只是把它变成
+> `500 图片包损坏或无法读取` 并写明原因 —— 也正因为如此才被发现。
