@@ -22,6 +22,7 @@ use crate::config::Settings;
 use crate::database::Database;
 use crate::models::{Document, DocStatus, DocumentVectorIndex};
 use crate::paths;
+use crate::services::arxiv::{self, ArxivClient};
 use crate::services::crossref::CrossrefClient;
 use crate::services::i18n::{self, list_to_db, parse_str_list};
 use crate::services::image_cache;
@@ -1430,121 +1431,40 @@ fn crossref_route(parsed: &Value, doc: &Document) -> (Option<String>, Option<Str
     (base, target)
 }
 
-async fn run_crossref(db: Arc<Database>, settings: Arc<Settings>, doc_id: i64) {
-    let doc = match fetch_doc(&db, doc_id).await {
-        Some(d) => d,
-        None => return,
-    };
-
-    let client = CrossrefClient::new(None, None);
-    let result = if let Some(doi) = doc.doi.as_deref() {
-        if normalize_doi(doi).is_some() {
-            client.lookup_by_doi(doi).await
-        } else if let Some(title) = doc.title.as_deref() {
-            client.lookup_by_title(title).await
-        } else {
-            None
-        }
-    } else if let Some(title) = doc.title.as_deref() {
-        client.lookup_by_title(title).await
-    } else {
-        None
-    };
-
-    let result = match result {
-        Some(r) => r,
-        None => return,
-    };
-
-    // 保存原始 Crossref 返回
-    let crossref_path = paths::get_crossref_path(&settings, doc_id);
-    if let Some(parent) = std::path::Path::new(&crossref_path).parent() {
+/// 保存网络元数据原始记录到 `crossref_path`。
+///
+/// arXiv 与 Crossref 共用同一个文件（`system.json` 的 `crossref_path` 模板），
+/// 靠文件里的 `source` 字段区分（arXiv 的记录是 `{"source":"arxiv","arxiv_id":…,"message":…}`，
+/// `message` 按 Crossref 形状拼，因此引用条目/详情页的解析逻辑完全不用改）。
+fn save_network_record(settings: &Settings, doc_id: i64, raw: &Value) {
+    let path = paths::get_crossref_path(settings, doc_id);
+    if let Some(parent) = std::path::Path::new(&path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(raw) = serde_json::to_string_pretty(&result["raw"]) {
-        let _ = std::fs::write(&crossref_path, raw);
-    }
-
-    let parsed = &result["parsed"];
-    let (base_lang, route) = crossref_route(parsed, &doc);
-
-    // 基础语言与 Crossref 不同（典型：中文文献 + 英文 Crossref）：文本字段整体写翻译，
-    // 不覆盖中文基础列；年份/DOI/来源/类型这些与语言无关的字段仍只补空。
-    if let Some(lang) = route {
-        let mut map = i18n::parse(doc.i18n.as_deref());
-        let incoming = i18n::single_lang_map(&lang, i18n::fields_from_flat(parsed));
-        let before = map.clone();
-        i18n::merge_missing(&mut map, &incoming);
-        let i18n_db = i18n::to_db(&map);
-        let _ = sqlx::query(
-            "UPDATE documents SET \
-                year = COALESCE(year, ?), \
-                doi = COALESCE(NULLIF(doi, ''), ?), \
-                source = COALESCE(NULLIF(source, ''), ?), \
-                doc_type = COALESCE(NULLIF(doc_type, ''), ?), \
-                language = COALESCE(NULLIF(language, ''), ?), \
-                i18n = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(value_i64(parsed, "year"))
-        .bind(
-            value_str(parsed, "doi")
-                .and_then(|d| normalize_doi(&d))
-                .unwrap_or_default(),
-        )
-        .bind(value_str(parsed, "source").unwrap_or_default())
-        .bind(normalize_doc_type(
-            &value_str(parsed, "doc_type").unwrap_or_default(),
-        ))
-        .bind(base_lang.unwrap_or_default())
-        .bind(&i18n_db)
-        .bind(now_iso())
-        .bind(doc_id)
-        .execute(db.pool())
-        .await;
-        if map != before {
-            info!("文档 {} 的 Crossref 英文元数据写入 i18n.{}", doc_id, lang);
+    if let Ok(text) = serde_json::to_string_pretty(raw) {
+        if let Err(e) = std::fs::write(&path, text) {
+            warn!("文档 {} 的网络元数据记录写入失败: {}", doc_id, e);
         }
-        return;
     }
-
-    let authors_text = list_to_db(&value_str_list(parsed, "authors"));
-    let keywords_text = list_to_db(&value_str_list(parsed, "keywords"));
-    let doi_norm = value_str(parsed, "doi").and_then(|d| normalize_doi(&d));
-
-    let _ = sqlx::query(
-        "UPDATE documents SET \
-            title = COALESCE(NULLIF(title, ''), ?), \
-            authors = COALESCE(NULLIF(authors, ''), ?), \
-            year = COALESCE(year, ?), \
-            doi = COALESCE(NULLIF(doi, ''), ?), \
-            source = COALESCE(NULLIF(source, ''), ?), \
-            journal = COALESCE(NULLIF(journal, ''), ?), \
-            keywords = COALESCE(NULLIF(keywords, ''), ?), \
-            abstract = COALESCE(NULLIF(abstract, ''), ?), \
-            doc_type = COALESCE(NULLIF(doc_type, ''), ?), \
-            language = COALESCE(NULLIF(language, ''), ?), \
-            updated_at = ? WHERE id = ?",
-    )
-    .bind(value_str(parsed, "title").unwrap_or_default())
-    .bind(&authors_text)
-    .bind(value_i64(parsed, "year"))
-    .bind(doi_norm.unwrap_or_default())
-    .bind(value_str(parsed, "source").unwrap_or_default())
-    .bind(value_str(parsed, "journal").unwrap_or_default())
-    .bind(&keywords_text)
-    .bind(value_str(parsed, "abstract").unwrap_or_default())
-    // 双保险：crossref 侧已经归一到标准名，这里再归一一次（老记录 / 手改过的映射不会再漏）
-    .bind(normalize_doc_type(&value_str(parsed, "doc_type").unwrap_or_default()))
-    .bind(value_str(parsed, "language").unwrap_or_default())
-    .bind(now_iso())
-    .bind(doc_id)
-    .execute(db.pool())
-    .await;
 }
 
-/// Crossref 覆盖式更新：以 Crossref 数据为准，覆盖已有字段（仅非空值覆盖）。
-/// 用于上传后自动获取权威元数据。
-pub(crate) async fn run_crossref_override(
+/// 文档对应的 arXiv id：DOI 是 arXiv 的 DOI 时以 DOI 为准；
+/// **没有 DOI** 时才去认文件名（`2612.07609v1.pdf`）—— 有 DOI 还猜文件名，
+/// 会把「按 arXiv 下载名保存的正式版论文」错挂回预印本的 DOI。
+fn arxiv_id_of(doi: Option<&str>, filename: &str) -> Option<String> {
+    if let Some(doi) = doi {
+        return arxiv::id_from_doi(doi);
+    }
+    arxiv::id_from_filename(filename)
+}
+
+/// 网络元数据抓取（覆盖式回填）：arXiv DOI → arXiv Atom 接口，其余 → Crossref。
+///
+/// 按 DOI 分流是必须的：arXiv 给论文注册的是 **DataCite** DOI（`10.48550/arXiv.*`），
+/// `api.crossref.org` 上查不到（404），所以 arXiv 的文献只能问 arXiv 自己的接口。
+/// **arXiv 抓取失败（接口不可用 / 没有该 id）时回退 Crossref**；没有 DOI 时退到「按题名查 Crossref」。
+/// 返回是否写入了元数据。
+pub(crate) async fn run_network_override(
     db: Arc<Database>,
     settings: Arc<Settings>,
     doc_id: i64,
@@ -1554,31 +1474,60 @@ pub(crate) async fn run_crossref_override(
         None => return false,
     };
 
-    // 仅在有 DOI 时查询（DOI 是最可靠的查询方式）
-    let doi = match doc.doi.as_deref() {
-        Some(d) if normalize_doi(d).is_some() => d,
-        _ => return false,
-    };
+    // 1) arXiv 优先
+    if let Some(arxiv_id) = arxiv_id_of(doc.doi.as_deref(), &doc.filename) {
+        match ArxivClient::new(None).lookup_by_id(&arxiv_id).await {
+            Some(result) => {
+                save_network_record(&settings, doc_id, &result["raw"]);
+                apply_network_record(&db, &doc, doc_id, &result["parsed"], "arXiv").await;
+                info!("文档 {} 的网络元数据来自 arXiv（{}）", doc_id, arxiv_id);
+                return true;
+            }
+            None => warn!(
+                "文档 {} 从 arXiv 获取 {} 失败，改为从 Crossref 获取",
+                doc_id, arxiv_id
+            ),
+        }
+    }
 
+    // 2) Crossref：DOI 最可靠，没有 DOI 时按题名查
     let client = CrossrefClient::new(None, None);
-    let result = client.lookup_by_doi(doi).await;
-
-    let result = match result {
-        Some(r) => r,
-        None => return false,
+    let result = if let Some(doi) = doc.doi.as_deref().filter(|d| normalize_doi(d).is_some()) {
+        client.lookup_by_doi(doi).await
+    } else if let Some(title) = doc
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        client.lookup_by_title(title).await
+    } else {
+        None
     };
+    let Some(result) = result else {
+        warn!(
+            "文档 {} 的网络元数据获取失败：arXiv / Crossref 都没有返回记录",
+            doc_id
+        );
+        return false;
+    };
+    save_network_record(&settings, doc_id, &result["raw"]);
+    apply_network_record(&db, &doc, doc_id, &result["parsed"], "Crossref").await;
+    true
+}
 
-    // 保存原始 Crossref 返回
-    let crossref_path = paths::get_crossref_path(&settings, doc_id);
-    if let Some(parent) = std::path::Path::new(&crossref_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(raw) = serde_json::to_string_pretty(&result["raw"]) {
-        let _ = std::fs::write(&crossref_path, raw);
-    }
-
-    let parsed = &result["parsed"];
-    let (base_lang, route) = crossref_route(parsed, &doc);
+/// 把网络元数据的 `parsed` 覆盖式写入数据库（非空值覆盖已有字段）。
+///
+/// 基础列存 PDF 主要语言，来源语言不同（典型：中文文献 + 英文网络数据）时
+/// 文本字段整体写 `i18n[lang]`，不动中文基础列（路由逻辑见 `crossref_route`）。
+async fn apply_network_record(
+    db: &Database,
+    doc: &Document,
+    doc_id: i64,
+    parsed: &Value,
+    label: &str,
+) {
+    let (base_lang, route) = crossref_route(parsed, doc);
 
     // 语言不同：文本字段覆盖 i18n，基础列（中文）一律不动
     if let Some(lang) = route {
@@ -1605,15 +1554,15 @@ pub(crate) async fn run_crossref_override(
         .bind(doc_id)
         .execute(db.pool())
         .await;
-        info!("文档 {} 的 Crossref 英文元数据覆盖写入 i18n.{}", doc_id, lang);
-        return true;
+        info!("文档 {} 的 {} 英文元数据覆盖写入 i18n.{}", doc_id, label, lang);
+        return;
     }
 
     let authors_text = value_list_text(parsed, "authors");
     let keywords_text = value_list_text(parsed, "keywords");
     let doi_norm = value_str(parsed, "doi").and_then(|d| normalize_doi(&d));
 
-    // 覆盖式更新：Crossref 非空值覆盖已有字段，空值保留原字段
+    // 覆盖式更新：网络数据（arXiv / Crossref）非空值覆盖已有字段，空值保留原字段
     let _ = sqlx::query(
         "UPDATE documents SET \
             title = COALESCE(?, title), \
@@ -1642,11 +1591,9 @@ pub(crate) async fn run_crossref_override(
     .bind(doc_id)
     .execute(db.pool())
     .await;
-
-    true
 }
 
-/// 上传（`extract_meta=full`）之后的元数据回填：先 Crossref，查不到就退化为 PDF 启发式抽取。
+/// 上传之后的元数据回填：先走网络（arXiv / Crossref），都查不到才退化为 PDF 启发式抽取。
 ///
 /// `fallback_heuristic` 由调用方决定：上传时若已经跑过启发式抽取（Info 字典里没 DOI 的那条 path），
 /// 就不必再跑一遍；`light` 模式也不回退（它只要 Crossref 的权威结果）。
@@ -1656,14 +1603,14 @@ pub(crate) async fn run_crossref_or_heuristic(
     doc_id: i64,
     fallback_heuristic: bool,
 ) {
-    if run_crossref_override(db.clone(), settings.clone(), doc_id).await {
+    if run_network_override(db.clone(), settings.clone(), doc_id).await {
         return;
     }
     if !fallback_heuristic {
         return;
     }
     info!(
-        "文档 {} 的 Crossref 没有可用记录，回退为 PDF 启发式抽取元数据",
+        "文档 {} 没有可用的网络元数据（arXiv/Crossref），回退为 PDF 启发式抽取元数据",
         doc_id
     );
     run_extract_pdf_meta(db, settings, doc_id).await;
@@ -1995,8 +1942,12 @@ pub fn router() -> axum::Router<()> {
         .route("/assist/api/pipeline/parse/:id", post(parse))
         .route("/assist/api/pipeline/extract/:id/", post(extract))
         .route("/assist/api/pipeline/extract/:id", post(extract))
-        .route("/assist/api/pipeline/crossref/:id/", post(crossref))
-        .route("/assist/api/pipeline/crossref/:id", post(crossref))
+        // 「从网络获取元数据」：arXiv DOI 走 arXiv，其余走 Crossref。
+        // `crossref` 是老路径，保留兼容（行为相同）。
+        .route("/assist/api/pipeline/fetch-meta/:id/", post(fetch_network_meta))
+        .route("/assist/api/pipeline/fetch-meta/:id", post(fetch_network_meta))
+        .route("/assist/api/pipeline/crossref/:id/", post(fetch_network_meta))
+        .route("/assist/api/pipeline/crossref/:id", post(fetch_network_meta))
         .route("/assist/api/pipeline/extract-pdf-meta/:id/", post(extract_pdf_meta))
         .route("/assist/api/pipeline/extract-pdf-meta/:id", post(extract_pdf_meta))
         .route("/assist/api/pipeline/index/:id/", post(index))
@@ -2481,7 +2432,11 @@ async fn extract(
     .into_response()
 }
 
-async fn crossref(
+/// POST /assist/api/pipeline/fetch-meta/{id} —— 从网络获取元数据（后台任务）
+///
+/// arXiv 的文献走 arXiv Atom 接口（其 DOI 是 DataCite 注册的，Crossref 查不到），
+/// 抓取失败才回退 Crossref；其它文献直接走 Crossref。
+async fn fetch_network_meta(
     Extension(role): Extension<auth::Role>,
     Extension(db): Extension<Arc<Database>>,
     Extension(settings): Extension<Arc<Settings>>,
@@ -2493,8 +2448,8 @@ async fn crossref(
     if fetch_doc(&db, id).await.is_none() {
         return (StatusCode::NOT_FOUND, Json(json!({"detail": "文献不存在"}))).into_response();
     }
-    tokio::spawn(run_crossref(db, settings, id));
-    Json(json!({"detail": "Crossref 获取任务已提交", "status": "crossref"})).into_response()
+    tokio::spawn(run_network_override(db, settings, id));
+    Json(json!({"detail": "网络元数据获取任务已提交", "status": "network"})).into_response()
 }
 
 async fn extract_pdf_meta(
@@ -2880,5 +2835,30 @@ mod extract_method_tests {
     fn task_types_are_distinct() {
         assert_eq!(ExtractMethod::Llm.task_type(), "extract");
         assert_eq!(ExtractMethod::Heuristic.task_type(), "extract-heuristic");
+    }
+}
+
+#[cfg(test)]
+mod network_source_tests {
+    use super::*;
+
+    #[test]
+    fn arxiv_id_prefers_doi_over_filename() {
+        // DOI 就是 arXiv 的 → 用它（版本号会去掉，DOI 里不带版本）
+        assert_eq!(
+            arxiv_id_of(Some("10.48550/arXiv.2612.07609"), "whatever.pdf").as_deref(),
+            Some("2612.07609")
+        );
+        // 别的 DOI（正式发表版）时**不能**按文件名猜成预印本
+        assert_eq!(
+            arxiv_id_of(Some("10.1016/j.automatica.2016.11.006"), "2612.07609v1.pdf"),
+            None
+        );
+        // 没有 DOI 时才认 arXiv 下载名
+        assert_eq!(
+            arxiv_id_of(None, "2612.07609v1.pdf").as_deref(),
+            Some("2612.07609")
+        );
+        assert_eq!(arxiv_id_of(None, "report.pdf"), None);
     }
 }

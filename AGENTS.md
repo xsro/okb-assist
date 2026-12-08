@@ -74,7 +74,7 @@ cargo build --release
 | `backend-rs/src/routers/` | 路由组：`documents.rs`、`pipeline.rs`、`chat.rs`、`admin.rs`、`config.rs`、`auth.rs`、`users.rs`、`drive.rs`、`openapi.rs`、`mod.rs` |
 | `backend-rs/src/services/drive.rs` | 用户网盘：路径安全、角色阈值、配额统计、目录列举、Content-Type 推断 |
 | `backend-rs/src/services/pdf_engine.rs` | PDF 解析引擎运行时选择（`mutool` 命令行 / 内置 `mupdf`，含能力兜底） |
-| `backend-rs/src/services/` | 后端适配器：`bibtex.rs`（BibTeX 解析 / LaTeX 还原）、`doc_type.rs`（**文档类型唯一词表**：归一化 / 标准列表 / Crossref 映射，见下方「文档类型词表」）、`file_state.rs`（文件事实 → 文献状态推导 + 运行时状态注册表 + 三态/PDF 健康 SQL 条件）、`llm.rs`（LLM/Embedding，支持 ollama 原生与 openai 兼容协议）、`qdrant.rs`、`mineru.rs`、`grep_search.rs`、`crossref.rs`、`pdf_meta.rs`、`citation.rs`（BibTeX / GB/T 7714 引用条目）、`vector_db.rs`、`datalab.rs`、`query_parser.rs`（**检索式唯一解析器**：WoS 风格词法/语法分析 → AST → SQL，见易错点 29）、`journal_alias.rs`（**期刊别名唯一实现**：缩写 → 多个期刊全名，见「期刊别名」一节）、`chat_store.rs`（问答会话文件存取）、`dup_scan.rs`（**重复检测唯一实现**：标题归一化 + 内容词分块 + 分带 Levenshtein + 并查集聚类，结果原子写入 `tmp_folder_path`，见「重复检测」一节）、`image_cache.rs`（图片按条目 LRU 缓存：seek 读中央目录 + 单条目，不整包读入）、`pdf_split.rs`（mutool 按页切分 PDF，供 MinerU 分片解析）、`fetch.rs`（大文件上传/下载兜底：无整体超时的客户端 + 流式落盘 + 重试 + 断点续传，见「解析结果包下载兜底」） |
+| `backend-rs/src/services/` | 后端适配器：`bibtex.rs`（BibTeX 解析 / LaTeX 还原）、`doc_type.rs`（**文档类型唯一词表**：归一化 / 标准列表 / Crossref 映射，见下方「文档类型词表」）、`file_state.rs`（文件事实 → 文献状态推导 + 运行时状态注册表 + 三态/PDF 健康 SQL 条件）、`llm.rs`（LLM/Embedding，支持 ollama 原生与 openai 兼容协议）、`qdrant.rs`、`mineru.rs`、`grep_search.rs`、`crossref.rs`、`arxiv.rs`（**arXiv 元数据唯一实现**：arXiv id/DOI 互转 + Atom 接口抓取，见「arXiv 支持」一节）、`pdf_meta.rs`、`citation.rs`（BibTeX / GB/T 7714 引用条目）、`vector_db.rs`、`datalab.rs`、`query_parser.rs`（**检索式唯一解析器**：WoS 风格词法/语法分析 → AST → SQL，见易错点 29）、`journal_alias.rs`（**期刊别名唯一实现**：缩写 → 多个期刊全名，见「期刊别名」一节）、`chat_store.rs`（问答会话文件存取）、`dup_scan.rs`（**重复检测唯一实现**：标题归一化 + 内容词分块 + 分带 Levenshtein + 并查集聚类，结果原子写入 `tmp_folder_path`，见「重复检测」一节）、`image_cache.rs`（图片按条目 LRU 缓存：seek 读中央目录 + 单条目，不整包读入）、`pdf_split.rs`（mutool 按页切分 PDF，供 MinerU 分片解析）、`fetch.rs`（大文件上传/下载兜底：无整体超时的客户端 + 流式落盘 + 重试 + 断点续传，见「解析结果包下载兜底」） |
 | `backend-rs/src/config_manager.rs`、`backend-rs/src/config.rs` | 配置加载（JSON 文件，带缓存） |
 | `backend-rs/src/database.rs`、`backend-rs/src/models.rs` | 数据模型与 SQLite 连接 |
 | `backend-rs/src/paths.rs` | 由 `system.json` 模板解析 PDF/Markdown/info/asset 路径 |
@@ -537,7 +537,7 @@ BibTeX 导入写 `inproceedings`（现在 `bibtex.rs` 已映射）、旧版实�
 | 需要 Crossref 词表（引用条目） | `services::doc_type::to_crossref()` |
 | 前端候选列表 | `GET /assist/api/documents/doc-types` 的 `standard`（值 + 中文标签） |
 
-- **写入口**：上传/登记（`doc_type` 为空）、Crossref 回填（`run_crossref` / `run_crossref_override` 双保险再归一）、
+- **写入口**：上传/登记（`doc_type` 为空）、网络元数据回填（`apply_network_record` 里再归一一次，双保险）、
   元数据抽取（`MetaRecord::apply`）、手工编辑（`update_document`，顺手 `info` 日志说明归一到谁）、BibTeX 导入、`merge_documents`。
   **新增任何写 `doc_type` 的路径必须先过 `normalize()`**，不要在别处再造映射表。
 - **存量数据**：`database.rs::init()` 里的 `migrate_doc_types()` 启动时把历史同义词一次性改写为标准名（幂等，
@@ -629,6 +629,42 @@ HTTP 端到端 release **1.7s**。`scan()` 是 CPU 密集，router 里必须 `sp
 **落盘**：`tmp_folder_path`（默认 `data/tmp`）下的 `duplicate-scan.json`，原子写（`*.json.tmp` + `rename`），
 内容只有分组 + `doc_ids` + `generated_at` + `signature` + `scanned_docs`，见易错点 30。
 
+### arXiv 支持（`services/arxiv.rs` + 详情页「从网络获取信息」）
+
+arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<id>`）。它**不在 Crossref 注册**，
+`api.crossref.org/works/10.48550/arXiv.…` 一律 404，所以「按 DOI 查 Crossref」对 arXiv 文献永远拿不到东西
+（表现：上传后元数据只剩文件名，或干脆空着）。现在的做法是**按 DOI 前缀分流**：
+
+| DOI | 数据源 | 入口 |
+|---|---|---|
+| `10.48550/arXiv.*` | arXiv Atom 接口（`export.arxiv.org/api/query?id_list=…`） | `services::arxiv::ArxivClient` |
+| 其它 | Crossref（老行为不变） | `services::crossref::CrossrefClient` |
+
+- **arXiv id 归一化**：`arxiv::normalize_id()` 认 `2612.07609` / `2612.07609v3` / `arXiv:…` /
+  `https://arxiv.org/abs/…` / `arxiv.org/pdf/….pdf` / 老格式 `hep-th/9901001`、`math.OC/0601001`；
+  **版本号一律丢掉**（DOI 里不带版本）。新格式 `YYMM.NNNNN` 的「MM」必须是 01–12（既符合真实 id 规律，
+  也顺便拦掉 `2024.12345` 这种形似但不是 id 的数字）。
+- **DOI ↔ id**：`arxiv::doi_of()` / `id_from_doi()`（只认 `10.48550/arXiv.*`，大小写不敏感）/ `is_arxiv_doi()`。
+- **从 PDF 认出 arXiv id**（`pdf_meta`）：先看 Info 字典（新版直接有 `/DOI (https://doi.org/…)`，
+  也有 `/arXivID (https://arxiv.org/abs/…)` —— `info_dict_from_entries` 会把整份 Info 文本扫一遍，
+  `scan_doi` 拿不到时用 `arxiv::id_from_text`），再退到文件名（`2612.07609v1.pdf` 或含 `arxiv` 的名字，
+  见 `id_from_filename`），最后才看首页前 1500 字里的 arXiv stamp（`arXiv:2612.07609v1 [math.OC] …`）。
+  `id_from_text` **只认 arXiv 链接与行首的 `arXiv:`**，正文/参考文献里引用的别人的 id 不会被当成本篇。
+- **网络元数据抓取**（`pipeline::run_network_override`，单篇按钮与批量补齐共用）：
+  arXiv DOI → arXiv 接口；**arXiv 抓取失败（接口挂了 / 没有该 id）才回退 Crossref**；没有 DOI 时按题名查 Crossref
+  （老行为）。结果**覆盖式**回填（非空值覆盖），语言不同的处理与 Crossref 完全一致（走 `crossref_route`）。
+- **落盘格式**：arXiv 与 Crossref 共用 `crossref_path` 那个 JSON，靠 `source` 字段区分。
+  arXiv 记录的 `message` 是**按 Crossref `message` 形状拼的**（title/author/DOI/type=posted-content/
+  publisher=arXiv/container-title=arXiv/issued/abstract/subject/URL，外加 `arxiv_id` / `arxiv_journal_ref` /
+  `arxiv_comment` / `arxiv_primary_category`），因此 `parse_crossref_item`、引用条目生成
+  （`CitationRecord::from_crossref`，BibTeX 走 `@unpublished`、GB/T 7714 走 `EB/OL`）、详情页的卷期页展示
+  全都无需改代码；`source` 只用于文案（「数据来源：arXiv / Crossref」）。
+- **接口与按钮**：`POST /assist/api/pipeline/fetch-meta/:id`（后台任务；老路径 `/pipeline/crossref/:id` 保留兼容）。
+  前端文案统一叫**「从网络获取信息」**：详情页折叠面板「网络元数据记录」（`DocumentCrossrefPanel.vue`）、
+  文档管理页「从网络获取」、管理页「补充缺失/重新抓取全部网络元数据」。
+- **礼貌**：arXiv 官方建议同一 IP 间隔 3 秒，本程序只在「上传一份 arXiv PDF」「手点一次按钮」时各发一次请求，
+  没有额外限速器；**不要**在批量循环里并发猛拉 arXiv。
+
 ### 元数据抽取（信息补全）的校对语义
 
 实现在 `backend-rs/src/routers/pipeline.rs` 的 `do_extract_impl` + `backend-rs/src/services/llm.rs` 的 `extract_metadata` / `build_extract_prompt`。
@@ -710,7 +746,7 @@ HTTP 端到端 release **1.7s**。`scan()` 是 CPU 密集，router 里必须 `sp
 | `runtime_state_path` | 运行时状态 sidecar 路径模板（`{id}` = 文档 ID；空串 = 只用进程内存） | `data/pipeline/{id}.json` |
 | `tmp_folder_path` | **临时/结果文件目录**：目前存放去重检测记录 `duplicate-scan.json`；相对路径按 `cwd`，支持 `{system_dir}` / `{env:VAR}`（与 `drive_root` 共用 `Settings::resolve_dir`） | `data/tmp` |
 | `drive_root` | 用户网盘根目录（私有 `users/{user_id}/`、公有 `_public/{folder_id}/`）；相对路径按 `cwd`，也可写绝对路径（独立磁盘/挂载点），支持 `{system_dir}` / `{env:VAR}` | `data/drive` |
-| `crossref_path` | Crossref 数据路径模板 | `data/markdowns/{id}_crossref.json` |
+| `crossref_path` | 网络元数据记录路径模板（arXiv 与 Crossref 共用，靠文件里的 `source` 区分） | `data/markdowns/{id}_crossref.json` |
 | `markdown_asset_path` | Markdown 资产包路径模板 | `data/pdfs/{id}/{id}.zip` |
 | `pdf_path` | PDF 文件路径模板 | `data/pdfs/{id}/{id}.pdf` |
 | `uploads_folder` | 上传目录 | `data/_uploads` |
@@ -786,8 +822,8 @@ HTTP 端到端 release **1.7s**。`scan()` 是 CPU 密集，router 里必须 `sp
    - `PUT /assist/api/documents/:id/markdown/lines` —— 按行范围替换源码（admin）。语义：`line_start` 0-based 含端点，`line_count` 为被替换行数（0 = 纯插入），新行数 = `content.split('\n').count()`（与「切片 join('\n')」严格互逆），写入为原子写且不做图片路径还原（与 `raw=1` 配对）。删行必须显式传 `delete: true`（空字符串固定等于 1 个空行，不能表达删行）。
    - **乐观并发控制**：`PUT .../markdown/` 与 `.../markdown/lines/` 都接受可选 `base_hash`（取自 GET 的 `hash`），不一致时返回 **409** `{code:"conflict", hash, detail}`；不传则跳过校验。两个写接口的响应都返回写入后的 `hash`。
    - `GET /assist/api/documents/:id/pdf-info` —— PDF 元信息报告：`{pdf: {file_size, pdf_version, page_count, encrypted, info, heuristics}}`。`info` 为 PDF Info 字典原始键值（mupdf feature 下只有标准字段；否则由 `mutool show trailer.Info` 解析，含自定义键如 `/doi`），`heuristics` 复用 `pdf_meta` 的启发式抽取结果。页数取 `trailer/Root/Pages/Count`，回退 `mutool pages` 计数；加密判断取 trailer 的 `/Encrypt`。
-   - `GET /assist/api/documents/:id/crossref` —— 读取 `crossref_path` 模板对应的已保存 Crossref 记录，返回 `{exists, path, raw, parsed, modified_at}`（`raw` 为 Crossref API 完整应答，`parsed` 与元数据补全同源）。
-   - `GET /assist/api/documents/:id/citation?format=bibtex|gbt7714&source=auto|crossref|document` —— 生成引用条目，返回 `{format, source, key, content}`。默认 `source=auto`：有 Crossref 记录就用它，否则退化为数据库元数据（`source=document`，卷期页会缺失）；`source=crossref` 且无记录时返回 404。引用键为「第一作者姓 + 年份 + 标题首个实词」。
+   - `GET /assist/api/documents/:id/crossref` —— 读取 `crossref_path` 模板对应的已保存**网络元数据记录**，返回 `{exists, path, source, raw, parsed, modified_at}`。`raw` 对 Crossref 是 API 完整应答，对 arXiv 是 `{"source":"arxiv","arxiv_id":…,"message":<按 Crossref 形状拼的>}`（`message` 同形，所以 `parsed`/引用条目/详情页展示全不用区分数据源，`source` 只用于文案）。
+   - `GET /assist/api/documents/:id/citation?format=bibtex|gbt7714&source=auto|crossref|document` —— 生成引用条目，返回 `{format, source, key, content}`（`source` 可能是 `arxiv`）。默认 `source=auto`：有网络记录（arXiv / Crossref）就用它，否则退化为数据库元数据（`source=document`，卷期页会缺失）；`source=crossref` 且无记录时返回 404。引用键为「第一作者姓 + 年份 + 标题首个实词」。
    - **访客公开详情**（`GET /assist/api/documents/public/:id`）：仅当 `system.json` 的 `public_detail_enabled = true` 时由 `token_middleware` 放行（匿名主体注入 `ViewOnly`）；返回 `PublicDocumentOut`（`documents.rs`）—— 只有书目元数据 + 摘要（含 `i18n` 翻译），**不含**文件名/哈希/文件大小/PDF 健康/索引库/运行时任务/时间戳，也不做实时 stat。前端 `DetailView.vue` 用 `isGuest = !tokenStore.isAuthenticated` 区分：访客不渲染操作按钮与三个折叠区（改为「登录后可查看」占位卡），顶部给登录横幅；访问其它路由仍会被守卫跳登录页。
    - **DOI 短链**（`/assist/doi/{doi}` → 详情页）：前端 `DoiResolveView.vue`（路由 `/assist/doi/:doi(.*)?`，`allowGuest`）拿整段余量当 DOI，调 `GET /assist/api/documents/public/by-doi/*doi` 换成 `id`，再 `router.replace` 到 `/assist/detail/:id`。该端点只回 `{found, id}`（不碰 `doc_to_out()`），因挂在 `public/` 前缀下，访客能否解析同样取决于 `public_detail_enabled`；未开启时 401 → 全局拦截器跳登录页并带 `redirect=/assist/doi/...`，登录后回跳继续解析。**DOI 必然带 `/`，所以两侧都不能用单段参数**：后端用通配符 `*doi`（`Path<String>` 会解码 `%2F`），前端用 `:doi(.*)?`（vue-router 会解码 `%2F`）；前端发送时整段 `encodeURIComponent`。
    - **DOI 比对统一归一化**：`doi_key()`（`normalize_doi` 去 `https://doi.org/` 等前缀与尾部标点 + 转小写）用于 `GET /documents/by-doi/:doi`（先精确匹配，未命中再 `LIKE` 粗筛 + `doi_key` 校验，兼容历史数据里带前缀/大小写不一致的值）、`GET /documents/public/by-doi/*doi`（DOI 短链换页，同一套匹配）与 `POST /documents/diff-dois`；写入口也归一化 —— `PUT /documents/:id`（`update_document`）与 `pipeline` 的 `MetaRecord::apply`。新增 DOI 写/比对照旧走这几个入口，别再直接字符串相等比较。
@@ -796,8 +832,8 @@ HTTP 端到端 release **1.7s**。`scan()` 是 CPU 密集，router 里必须 `sp
    - **文件事実筛选与文件构成统计**：列取端点 `?pdf_state=｜md_state=｜zip_state=`（`present` / `absent` / `unknown`，逗号多选，非法值 400）与 `search-info` **共用** `documents::state_condition(kind, raw)`（不占绑定参数），所以从监控面板带入的筛选在搜索时不会丢掉；`GET /assist/api/admin/stats` 额外返回 `file_counts`（`pdf_only` / `pdf_and_md` / `md_only` / `none` / `with_zip`，按 `pdf_size`/`md_size`/`zip_size` 聚合，零磁盘 IO），前端「监控面板」的「文件构成」卡片点进去就是带 `?pdf_state=&md_state=` 的文献列表（`md_size` 为 `NULL`/`0` 都算「不存在」）。
    - **全量比对索引**（`GET /documents/doi-hash-index`）：一次返回库内全部文献的 `{count, with_doi, with_hash, generated_at, documents:[{id, doi, doi_key, file_hash, pdf_health}]}`（`doi_key` 已归一化小写，空 DOI/空哈希为 `null`），供 `client-rs` 批量比对；客户端拉一次就完成整库比对，不再按 DOI 逐条请求 `by-doi`。只返回比对必需字段（不带 title/abstract），新增字段时注意保持轻量。
    - **元数据抽取模式**（表单字段 `extract_meta`，三态，缺省 `full`）：
-     - `full`（默认，Web 上传不传即此值）：先读 PDF **Info 字典** 拿 DOI（`pdf_meta::doi_from_info_dict_async`，单次 `mutool show trailer.Info` / mupdf 遍历 `/Info`）→ 有 DOI 就 `tokio::spawn(pipeline::run_crossref_or_heuristic)` 走 Crossref 回填权威元数据；Info 字典**没有** DOI 时退化为启发式抽取（`extract_pdf_metadata_from_path_async`，题名/作者/年份/刊名/摘要/关键词 + 从正文里搜 DOI），搜到 DOI 也跑 Crossref。**Crossref 查不到（无记录/断网）时 `run_crossref_or_heuristic` 会回退为「PDF 启发式抽取」（复用 `pipeline::run_extract_pdf_meta`，只补空字段）**—— 但上传阶段已经跑过启发式的（Info 字典没 DOI 的那条路径）不会重复跑；想补 Crossref 记录可事后调 `POST /assist/api/admin/fill-crossref`。
-     - `light`：只做 Info 字典 DOI → Crossref，**不抽正文**（不再起 `mutool draw -F text`，上传后「等服务端处理」基本只剩落盘 + 落库）。**`client-rs` 的 `zotero` / `dir` 默认就是这一档**；它的 `--extract-meta` 取值为 `light` / `full` / `off`（`off` 发的是 `extract_meta=false`），**单独写 `--extract-meta` 不带值 = `full`**（兼容旧的开关写法），见 `ExtractMeta`（`client-rs/src/util.rs`）。
+     - `full`（默认，Web 上传不传即此值）：先读 PDF **Info 字典** 拿 DOI（`pdf_meta::doi_from_info_dict_async`，单次 `mutool show trailer.Info` / mupdf 遍历 `/Info`）→ 有 DOI 就 `tokio::spawn(pipeline::run_crossref_or_heuristic)` 走**网络元数据回填**（arXiv DOI 走 arXiv 接口，其余走 Crossref，见「arXiv 支持」）；Info 字典**没有** DOI 时退化为启发式抽取（`extract_pdf_metadata_from_path_async`，题名/作者/年份/刊名/摘要/关键词 + 从正文里搜 DOI），搜到 DOI 也走网络回填。**网络源都没有记录（arXiv 失败 + Crossref 无记录 / 断网）时 `run_crossref_or_heuristic` 会回退为「PDF 启发式抽取」（复用 `pipeline::run_extract_pdf_meta`，只补空字段）**—— 但上传阶段已经跑过启发式的（Info 字典没 DOI 的那条路径）不会重复跑；想补网络记录可事后调 `POST /assist/api/admin/fill-crossref`。arXiv 的 PDF 即使 Info 字典里没有 `/DOI`（旧版只有 `/arXivID`）也能兜出 DOI：`/arXivID` → `services::arxiv::id_from_text`，连 PDF 元数据都没有时用文件名（`2612.07609v1.pdf`）。
+     - `light`：只做 Info 字典 DOI（含 `/arXivID` 推出的 arXiv DOI）+ 文件名里的 arXiv id → 网络元数据，**不抽正文**（不再起 `mutool draw -F text`，上传后「等服务端处理」基本只剩落盘 + 落库）。**`client-rs` 的 `zotero` / `dir` 默认就是这一档**；它的 `--extract-meta` 取值为 `light` / `full` / `off`（`off` 发的是 `extract_meta=false`），**单独写 `--extract-meta` 不带值 = `full`**（兼容旧的开关写法），见 `ExtractMeta`（`client-rs/src/util.rs`）。
      - `false`：完全跳过（`meta` 为空对象、不读 PDF、不跑 Crossref），记录只有文件名 / 哈希 / 调用方显式传入的 `doi`。事后可用 `POST /assist/api/pipeline/extract-pdf-meta/:id`（文档管理页 / 流水线）补上。
      - 其他值 → **400**；`true`/空串 按 `full` 处理（兼容旧布尔写法）。**不要再加 `auto_process` 字段**（已删除）：Crossref 回填由「模式 ≠ false 且解析出 DOI」决定。
    - **上传去重**（`POST /documents/upload`，`upload_document`）：先用 `find_doc_by_hash`（只查 `file_hash` 索引，**不抽 PDF 元数据**）比哈希；未命中再比 DOI —— DOI 来源：**显式表单字段优先**，否则 `extract_meta` ≠ `false` 时读一次 **PDF Info 字典**（`light`/`full` 都走，成本只有一次结构读取）；`full` 模式且 Info 字典没有 DOI 时才退化为启发式抽取拿 DOI（结果缓存进 `meta_cache`，建记录时复用，不重复拆 PDF）；`extract_meta=false` 且没有显式 `doi` 时不做这层 DOI 去重。
@@ -836,11 +872,12 @@ HTTP 端到端 release **1.7s**。`scan()` 是 CPU 密集，router 里必须 `sp
 - **批量进度 / 暂停状态存于进程内存**：模块级全局变量，**进程重启即丢失**。重启后需手动重新触发。
 - **维护类任务也走后台**：`POST /assist/api/admin/recalculate-hashes`（重算 `file_hash`）、`POST /assist/api/admin/check-pdf-health`（批量 PDF 健康检查）、`POST /assist/api/admin/sync-file-sizes`（同步文件大小）都立即返回、后台执行。三者都支持 `?only_missing=1`（也接受 `true` / `yes` / `on`）：只处理「缺失」的文档 —— `file_hash` 为空 / `pdf_health` 为空 / **`fs_synced_at` 为空（从未同步过文件事实）**，即「补缺」而非全量重做（注意：`size` 列为 `NULL` 现在表示「文件确实不存在」，**不再**是「缺失」），返回体里的 `only_missing` 回显实际模式；管理页「维护操作」里「补充缺失 …」与「… 全部」按钮成对使用同一端点。重算哈希与健康检查都是**逐个串行**（不并发、不占流水线信号量），每条用 `pipeline::track_maintenance_task()` 登记到「活跃任务」表（`task_type = "hash"` / `"pdf-health"`，进度为「第 i/N 条」，文案只存进程内、不写 `documents.status_message`）；进程内各有 `HASH_RECALC_RUNNING` / `PDF_HEALTH_RUNNING` 标记防止重复提交，进程重启即中断。
 
-另有 **Crossref 补齐**端点 `POST /assist/api/admin/fill-crossref`（admin）：按 `documents.doi` 逐个调
-`pipeline::run_crossref_override()`（一次 Crossref 查询 → 写 `crossref_path` 原始记录 → 覆盖式回填元数据），
-`?only_missing=1` 只处理「有 DOI 但本地还没有非空 crossref 记录文件」的文档（上传时 Crossref 没查到 / 当时断网）；
+另有 **网络元数据补齐**端点 `POST /assist/api/admin/fill-crossref`（admin）：按 `documents.doi` 逐个调
+`pipeline::run_network_override()`（arXiv DOI → arXiv 接口，其余 → 一次 Crossref 查询；写 `crossref_path`
+原始记录 → 覆盖式回填元数据），
+`?only_missing=1` 只处理「有 DOI 但本地还没有非空网络记录文件」的文档（上传时没查到 / 当时断网）；
 同样**后台串行 + `track_maintenance_task(task_type = "crossref")` + `CROSSREF_FILL_RUNNING` 防重复**，
-管理页「维护操作」里是「补充缺失的 Crossref 数据 / 重新抓取全部 Crossref」一对按钮。
+管理页「维护操作」里是「补充缺失的网络元数据 / 重新抓取全部网络元数据」一对按钮。
 
 另有**同步**运维端点 `POST /assist/api/admin/database/checkpoint?mode=truncate`（admin）：执行
 `PRAGMA wal_checkpoint(<mode>)` 把 WAL 合并回主库（`passive` / `full` / `restart` / `truncate`，默认 `truncate`）。

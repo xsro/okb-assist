@@ -72,7 +72,7 @@ const TASK_LABELS: Record<string, string> = {
   index: '索引中',
   hash: '重算哈希中',
   'pdf-health': 'PDF 健康检查中',
-  crossref: '获取 Crossref 中',
+  crossref: '获取网络元数据中',
   'extract-pdf-meta': '读取 PDF 元信息中',
   'extract-heuristic': '启发式抽取元数据中'
 }

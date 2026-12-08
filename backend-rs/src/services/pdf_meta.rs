@@ -76,7 +76,11 @@ pub fn doi_from_info_dict(path: &Path) -> Option<String> {
         crate::services::pdf_engine::PdfEngine::Mupdf => info_dict_text_mupdf(path),
         _ => mutool_show(path, &["trailer.Info"]),
     }?;
-    scan_doi(&text)
+    // 先按 DOI 文本扫；arXiv 的 PDF 只给 `/arXivID`（`https://arxiv.org/abs/xxxx`）时按 id 推出 DOI
+    scan_doi(&text).or_else(|| {
+        crate::services::arxiv::id_from_text(&text)
+            .and_then(|id| crate::services::arxiv::doi_of(&id))
+    })
 }
 
 /// `doi_from_info_dict` 的异步版（在阻塞线程池里读文件）
@@ -85,6 +89,33 @@ pub async fn doi_from_info_dict_async(path: String) -> Option<String> {
         .await
         .ok()
         .flatten()
+}
+
+/// arXiv PDF 的 DOI 兜底：arXiv 给每篇论文注册 DataCite DOI（`10.48550/arXiv.<id>`），
+/// 但**正文里没有 DOI**，只有 Info 字典的 `/DOI`（`services::arxiv` 认得出）
+/// 或页首的 arXiv stamp（`arXiv:2612.07609v1 [math.OC] …`）/ 文件名（`2612.07609v1.pdf`）。
+///
+/// 只在前面所有启发式都没找到 DOI 时才用；`id_from_text` 只认行首的 `arXiv:` 与 arXiv 链接，
+/// 所以正文/参考文献里引用的别人的 arXiv id 不会被误算成本篇。
+fn fill_arxiv_doi(
+    filename: Option<&str>,
+    plain: &str,
+    result: &mut serde_json::Map<String, Value>,
+) {
+    if result.contains_key("doi") {
+        return;
+    }
+    // stamp 在首页页眉附近，只扫前 1500 字，避免撞上正文/参考文献里成行出现的 `arXiv:…`
+    let head: String = plain.chars().take(1500).collect();
+    let id = filename
+        .and_then(crate::services::arxiv::id_from_filename)
+        .or_else(|| crate::services::arxiv::id_from_text(&head));
+    if let Some(id) = id {
+        if let Some(doi) = crate::services::arxiv::doi_of(&id) {
+            tracing::debug!("按 arXiv id {} 推出 DOI {}", id, doi);
+            result.insert("doi".to_string(), Value::String(doi));
+        }
+    }
 }
 
 /// 从磁盘上的 PDF 提取元数据（按运行时引擎分发）
@@ -156,6 +187,7 @@ fn extract_pdf_metadata_from_path_mupdf(
     if let Some(info) = info.as_ref() {
         fill_from_info_dict(info, filename, &mut result);
     }
+    fill_arxiv_doi(filename, &plain, &mut result);
 
     serde_json::Value::Object(result)
 }
@@ -183,6 +215,7 @@ fn extract_pdf_metadata_from_path_mutool(
     if let Some(info) = info.as_ref() {
         fill_from_info_dict(info, filename, &mut result);
     }
+    fill_arxiv_doi(filename, &plain, &mut result);
 
     serde_json::Value::Object(result)
 }
@@ -289,6 +322,7 @@ fn extract_pdf_report_from_path_mupdf(
     if let Some(parsed) = info_dict_from_entries(&heuristic_entries) {
         fill_from_info_dict(&parsed, filename, &mut heuristic);
     }
+    fill_arxiv_doi(filename, &plain, &mut heuristic);
     report.insert("heuristics".to_string(), serde_json::Value::Object(heuristic));
 
     serde_json::Value::Object(report)
@@ -328,6 +362,7 @@ fn extract_pdf_report_from_path_mutool(
     if let Some(parsed) = info_dict_from_entries(&entries) {
         fill_from_info_dict(&parsed, filename, &mut heuristic);
     }
+    fill_arxiv_doi(filename, &plain, &mut heuristic);
     report.insert("heuristics".to_string(), serde_json::Value::Object(heuristic));
 
     serde_json::Value::Object(report)
@@ -379,6 +414,8 @@ struct InfoDict {
     subject: Option<String>,
     keywords: Option<String>,
     creation_date: Option<String>,
+    /// Info 字典里能认出来的 DOI（含 arXiv 的 `/arXivID` 推出的 `10.48550/arXiv.*`）
+    doi: Option<String>,
 }
 
 fn extract_info_dict_from_path(path: &Path) -> Option<InfoDict> {
@@ -491,12 +528,24 @@ fn info_dict_from_entries(entries: &[(String, String)]) -> Option<InfoDict> {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
     };
+    // DOI 可能在任何自定义键里（`/DOI`、`/doi`、`/Subject`…），整份 Info 字典扫一遍最省事。
+    // arXiv 的 PDF 就把 `10.48550/arXiv.xxxx` 写在 `/DOI` 里（同时还有一个 `/arXivID`）。
+    let joined: String = entries
+        .iter()
+        .map(|(k, v)| format!("{} {}", k, v))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let doi = scan_doi(&joined).or_else(|| {
+        crate::services::arxiv::id_from_text(&joined)
+            .and_then(|id| crate::services::arxiv::doi_of(&id))
+    });
     Some(InfoDict {
         title: get("Title"),
         author: get("Author"),
         subject: get("Subject"),
         keywords: get("Keywords"),
         creation_date: get("CreationDate"),
+        doi,
     })
 }
 
@@ -802,6 +851,13 @@ fn fill_from_info_dict(
             // subject 常被排版软件拿来塞整段摘要，太短的（口号、版权声明）不算
             if val.chars().count() > 80 {
                 result.insert("abstract".to_string(), serde_json::Value::String(val));
+            }
+        }
+    }
+    if !result.contains_key("doi") {
+        if let Some(ref val) = info.doi {
+            if let Some(doi) = normalize_doi(val) {
+                result.insert("doi".to_string(), serde_json::Value::String(doi));
             }
         }
     }
@@ -3129,6 +3185,45 @@ http://dx.doi.org/10.1016/j.automatica.2016.11.006\n0005-1098/© 2016 Elsevier L
     }
 
     #[test]
+    fn arxiv_pdf_gets_doi_from_filename_or_stamp() {
+        // arXiv 的 PDF 正文里没有 DOI：要么 Info 字典里有 `/DOI`（走 scan_doi），
+        // 要么只能靠下载名（`2612.07609v1.pdf`）或页首 stamp 推出来。
+        let mut map = serde_json::Map::new();
+        fill_arxiv_doi(Some("2612.07609v1.pdf"), "", &mut map);
+        assert_eq!(
+            map.get("doi").and_then(|v| v.as_str()),
+            Some("10.48550/arXiv.2612.07609")
+        );
+
+        // 页首 stamp（行首 `arXiv:`）
+        let mut map = serde_json::Map::new();
+        let stamp = "arXiv:2612.07609v1 [math.OC] 4 Dec 2026\nTitle\n";
+        fill_arxiv_doi(Some("paper.pdf"), stamp, &mut map);
+        assert_eq!(
+            map.get("doi").and_then(|v| v.as_str()),
+            Some("10.48550/arXiv.2612.07609")
+        );
+
+        // 已经扫到 DOI 就不改（文件名 / stamp 只是兜底）
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "doi".to_string(),
+            serde_json::json!("10.1016/j.automatica.2016.11.006"),
+        );
+        fill_arxiv_doi(Some("2612.07609v1.pdf"), "", &mut map);
+        assert_eq!(
+            map.get("doi").and_then(|v| v.as_str()),
+            Some("10.1016/j.automatica.2016.11.006")
+        );
+
+        // 正文里引用的别人的 arXiv id（不在行首）不能算成自己的
+        let mut map = serde_json::Map::new();
+        let body = "As shown in [12] J. Smith, arXiv:2312.07609v2, the bound holds.\n";
+        fill_arxiv_doi(Some("paper.pdf"), body, &mut map);
+        assert!(map.get("doi").is_none());
+    }
+
+    #[test]
     fn scan_doi_keeps_ordinary_copyright_footer() {
         // 常规页脚的 DOI 行不能被误判成「别人的 DOI」
         let text = "http://dx.doi.org/10.1016/j.automatica.2016.11.006\n© 2016 Elsevier Ltd. All rights reserved.\n";
@@ -3137,5 +3232,6 @@ http://dx.doi.org/10.1016/j.automatica.2016.11.006\n0005-1098/© 2016 Elsevier L
             Some("10.1016/j.automatica.2016.11.006")
         );
     }
+
 }
 

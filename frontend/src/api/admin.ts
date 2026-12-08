@@ -115,9 +115,11 @@ export function syncFileSizes(opts: MaintenanceOptions = {}) {
 }
 
 /**
- * 按 DOI 补齐 Crossref 元数据（后台任务，进度见「活跃任务」）。
+ * 按 DOI 补齐网络元数据（后台任务，进度见「活跃任务」）。
  *
- * `onlyMissing` = 只处理「有 DOI 但本地还没有 Crossref 记录」的文档；
+ * arXiv 的文献走 arXiv 接口，其余走 Crossref（后端同一条路径）。
+ *
+ * `onlyMissing` = 只处理「有 DOI 但本地还没有网络元数据记录」的文档；
  * 不带则逐个重抓全部带 DOI 的文档（抓到的元数据覆盖式回填）。
  */
 export function fillCrossref(opts: MaintenanceOptions = {}) {

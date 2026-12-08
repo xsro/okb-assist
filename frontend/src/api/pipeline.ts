@@ -96,12 +96,15 @@ export function getDocumentStatus(id: number) {
   )
 }
 
-/** Crossref 补充元数据 */
-export function crossrefDocument(id: number) {
+/** 从网络获取元数据（arXiv DOI 走 arXiv，其余走 Crossref；后台任务） */
+export function fetchNetworkMeta(id: number) {
   return apiPost<{ detail: string; status: string }>(
-    `/assist/api/pipeline/crossref/${id}/`
+    `/assist/api/pipeline/fetch-meta/${id}/`
   )
 }
+
+/** @deprecated 老名字，等同上方的 `fetchNetworkMeta`（`/pipeline/crossref` 仍兼容） */
+export const crossrefDocument = fetchNetworkMeta
 
 /** 从 PDF 内嵌元数据提取 */
 export function extractPdfMeta(id: number) {

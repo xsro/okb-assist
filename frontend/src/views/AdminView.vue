@@ -169,14 +169,14 @@
         <br>
         <button
           class="btn btn-outline"
-          title="只抓取「有 DOI 但本地还没有 Crossref 记录文件」的文档（上传时 Crossref 没查到 / 当时网络不通的都在内）；后台逐条执行，进度见下方「活跃任务」"
+          title="只抓取「有 DOI 但本地还没有网络元数据记录」的文档（上传时没查到 / 当时网络不通的都在内）：arXiv 的文献走 arXiv 接口，其余走 Crossref；后台逐条执行，进度见下方「活跃任务」"
           @click="fillMissingCrossref"
-        >补充缺失的 Crossref 数据</button>
+        >补充缺失的网络元数据</button>
         <button
           class="btn btn-outline"
-          title="逐个按 DOI 重新抓取所有文档的 Crossref 元数据并覆盖式回填（后台执行，进度见下方「活跃任务」）"
+          title="逐个按 DOI 重新抓取所有文档的网络元数据并覆盖式回填（arXiv 走 arXiv 接口，其余走 Crossref；后台执行，进度见下方「活跃任务」）"
           @click="fillAllCrossref"
-        >重新抓取全部 Crossref</button>
+        >重新抓取全部网络元数据</button>
         <br>
         <button class="btn btn-outline" @click="dedup">文献去重</button>
         <button class="btn btn-outline" @click="goDuplicates">手动去重</button>
@@ -578,25 +578,25 @@ async function syncMissingFileSizes() {
 
 /** 只补还没有 Crossref 记录文件的文档（不动已有记录） */
 async function fillMissingCrossref() {
-  if (!confirm('确定只抓取「有 DOI 但还没有 Crossref 记录」的文档？任务在后台逐条执行，进度见下方「活跃任务」。')) return
+  if (!confirm('确定只抓取「有 DOI 但还没有网络元数据记录」的文档？任务在后台逐条执行，进度见下方「活跃任务」。')) return
   try {
     const res = await fillCrossref({ onlyMissing: true })
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
   } catch {
-    showError('Crossref 补齐提交失败')
+    showError('网络元数据补齐提交失败')
   }
 }
 
 /** 逐个重抓全部带 DOI 的文档（覆盖式回填） */
 async function fillAllCrossref() {
-  if (!confirm('确定按 DOI 重新抓取所有文档的 Crossref 元数据？会覆盖式回填非空字段，任务在后台逐条执行，进度见下方「活跃任务」。')) return
+  if (!confirm('确定按 DOI 重新抓取所有文档的网络元数据？会覆盖式回填非空字段，任务在后台逐条执行，进度见下方「活跃任务」。')) return
   try {
     const res = await fillCrossref()
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
   } catch {
-    showError('Crossref 重抓提交失败')
+    showError('网络元数据重抓提交失败')
   }
 }
 
@@ -635,7 +635,7 @@ function taskTypeLabel(type: string): string {
     extract: '元数据提取',
     'extract-heuristic': '启发式抽取',
     index: '索引',
-    crossref: 'Crossref',
+    crossref: '网络元数据',
     'extract-pdf-meta': 'PDF 元数据',
     hash: '重算哈希',
     'pdf-health': 'PDF 健康检查'

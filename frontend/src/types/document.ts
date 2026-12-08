@@ -281,12 +281,14 @@ export interface PdfInfoResponse {
   pdf: PdfInfoReport
 }
 
-/** Crossref 记录响应（后端 /crossref） */
+/** 网络元数据记录响应（后端 /documents/:id/crossref，arXiv 与 Crossref 共用） */
 export interface CrossrefRecordResponse {
   id: number
   exists: boolean
   path: string
-  /** 原始 JSON（Crossref API 应答） */
+  /** 实际数据源：arxiv / crossref */
+  source: NetworkSource | null
+  /** 原始 JSON（Crossref 应答，或按 Crossref 形状拼的 arXiv 记录） */
   raw: Record<string, unknown> | null
   /** 解析后的摘要（字段与元数据补全一致） */
   parsed: Record<string, unknown> | null
@@ -294,14 +296,17 @@ export interface CrossrefRecordResponse {
   modified_at: string | null
 }
 
+/** 网络元数据来源 */
+export type NetworkSource = 'arxiv' | 'crossref'
+
 export type CitationFormat = 'bibtex' | 'gbt7714'
 
 /** 引用条目响应（后端 /citation） */
 export interface CitationResponse {
   id: number
   format: CitationFormat
-  /** 数据来源：crossref 记录，或退化为文档元数据 */
-  source: 'crossref' | 'document'
+  /** 数据来源：网络记录（arXiv / Crossref），或退化为文档元数据 */
+  source: 'arxiv' | 'crossref' | 'document'
   key: string
   content: string
 }

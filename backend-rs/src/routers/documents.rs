@@ -1607,6 +1607,16 @@ async fn upload_document(
             doi_field = Some(doi);
         }
     }
+    // arXiv 的 PDF 未必写 `/DOI`（旧版只有 `/arXivID`，再老一点连 PDF 元数据都没有），
+    // 但 arXiv 的下载名就是 id（`2612.07609v1.pdf`）—— 用文件名兜出 DataCite DOI。
+    if doi_field.is_none() && extract_meta != ExtractMode::Off {
+        if let Some(doi) = crate::services::arxiv::id_from_filename(&filename)
+            .and_then(|id| crate::services::arxiv::doi_of(&id))
+        {
+            tracing::info!("按文件名认出 arXiv id，推出 DOI: {}", doi);
+            doi_field = Some(doi);
+        }
+    }
 
     // ── 去重 ────────────────────────────────────────────────────────────
     // 1. 哈希去重：只查 `file_hash` 索引，完全不碰 PDF 内容（原来的实现先抽元数据再比对，
@@ -4712,16 +4722,25 @@ async fn get_pdf_info(
     .into_response()
 }
 
-/// 读取 Crossref 原始记录（文件中的 `message` 部分）
-fn read_crossref_message(settings: &Settings, id: i64) -> Option<Value> {
+/// 读取已保存的**网络元数据记录**：返回 `(Crossref 形状的 message, 数据源)`。
+///
+/// 文件里可能是 Crossref API 的完整应答（含 `message`），也可能是 arXiv 记录
+/// （`{"source":"arxiv","arxiv_id":…,"message":<按 Crossref 形状拼的>}`），
+/// 两者都带 `message`，所以引用条目/详情页的解析逻辑通用；数据源只用于文案（arXiv / Crossref）。
+fn read_network_record(settings: &Settings, id: i64) -> Option<(Value, String)> {
     let path = paths::get_crossref_path(settings, id);
     let raw = std::fs::read_to_string(&path).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
-    // 文件内容为 Crossref API 的完整应答（含 message），也兼容仅保存 message 的情况
+    let source = value
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("crossref")
+        .to_string();
+    // 文件内容为完整应答（含 message），也兼容仅保存 message 的情况
     if value.get("message").is_some() {
-        Some(value["message"].clone())
+        Some((value["message"].clone(), source))
     } else if value.get("DOI").is_some() {
-        Some(value)
+        Some((value, source))
     } else {
         None
     }
@@ -4752,6 +4771,7 @@ async fn get_crossref_record(
             "path": crossref_path,
             "raw": Value::Null,
             "parsed": Value::Null,
+            "source": Value::Null,
             "modified_at": Value::Null,
         }))
         .into_response();
@@ -4787,6 +4807,11 @@ async fn get_crossref_record(
     };
 
     // 解析后的摘要（字段与元数据补全保持一致）
+    let source = raw
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("crossref")
+        .to_string();
     let message = raw.get("message").cloned().unwrap_or_else(|| raw.clone());
     let parsed = crate::services::crossref::parse_crossref_item(&message).unwrap_or(Value::Null);
 
@@ -4794,6 +4819,7 @@ async fn get_crossref_record(
         "id": id,
         "exists": true,
         "path": crossref_path,
+        "source": source,
         "raw": raw,
         "parsed": parsed,
         "modified_at": modified_at,
@@ -4839,18 +4865,21 @@ async fn get_citation(
     };
 
     let source_arg = query.source.as_deref().unwrap_or("auto").trim().to_lowercase();
-    let crossref_message = if source_arg == "document" {
+    let network_record = if source_arg == "document" {
         None
     } else {
-        read_crossref_message(&settings, id)
+        read_network_record(&settings, id)
     };
 
-    let record = match (source_arg.as_str(), crossref_message) {
+    let record = match (source_arg.as_str(), network_record) {
         ("crossref", None) => {
-            return (StatusCode::NOT_FOUND, Json(json!({"detail": "该文献暂无 Crossref 记录"})))
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"detail": "该文献暂无网络元数据记录"})),
+            )
                 .into_response()
         }
-        (_, Some(message)) => CitationRecord::from_crossref(&message, "crossref"),
+        (_, Some((message, source))) => CitationRecord::from_crossref(&message, &source),
         (_, None) => CitationRecord::from_document(&doc, "document"),
     };
 

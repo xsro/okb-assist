@@ -87,7 +87,11 @@
             @click="runStage('extract-fast')"
           >从 Markdown（启发式）</button>
           <button class="btn btn-outline" @click="enrichPdfMeta">PDF 元数据</button>
-          <button class="btn btn-outline" @click="enrichCrossref">Crossref</button>
+          <button
+            class="btn btn-outline"
+            title="按 DOI 从网络抓取权威元数据：arXiv 的文献走 arXiv 接口，其余走 Crossref（后台任务）"
+            @click="enrichNetwork"
+          >从网络获取</button>
         </div>
       </div>
 
@@ -380,7 +384,7 @@ import {
   indexDocument,
   getDocumentIndexes,
   clearParseOutput,
-  crossrefDocument,
+  fetchNetworkMeta,
   extractPdfMeta
 } from '@/api/pipeline'
 import { useToast } from '@/composables/useToast'
@@ -879,11 +883,11 @@ async function onReplaceAssetSelected(e: Event) {
   }
 }
 
-async function enrichCrossref() {
+async function enrichNetwork() {
   const id = parseInt(route.params.id as string)
   try {
-    await crossrefDocument(id)
-    showSuccess('Crossref 补充任务已提交')
+    await fetchNetworkMeta(id)
+    showSuccess('网络元数据获取任务已提交')
     setTimeout(load, 2000)
   } catch (err) {
     showError(getErrorMessage(err))

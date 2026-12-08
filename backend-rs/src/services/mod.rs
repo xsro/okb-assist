@@ -1,5 +1,6 @@
 //! 服务适配器模块。
 
+pub mod arxiv;
 pub mod bibtex;
 pub mod chat_store;
 pub mod citation;

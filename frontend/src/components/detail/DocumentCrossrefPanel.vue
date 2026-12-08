@@ -1,6 +1,6 @@
 <template>
   <CollapsiblePanel
-    title="Crossref 记录"
+    title="网络元数据记录"
     :badge="badge"
     :hint="data?.exists ? fileName : ''"
     :loading="loading"
@@ -11,16 +11,17 @@
       <!-- 无记录 -->
       <div v-if="!data.exists" class="empty-block">
         <p class="empty-hint">
-          尚未保存 Crossref 记录。你可以先用 DOI 触发一次获取（后台任务，成功后在此刷新）。
+          尚未保存网络元数据记录。点「从网络获取信息」按 DOI 抓取一次（后台任务，完成后此处自动刷新）：
+          arXiv 的文献走 arXiv 接口，其余走 Crossref。
         </p>
         <div class="empty-actions">
           <button
             v-if="tokenStore.canEdit"
             class="btn btn-sm"
             :disabled="fetching"
-            @click="fetchFromCrossref"
+            @click="fetchFromNetwork"
           >
-            {{ fetching ? '已提交，等待结果…' : '从 Crossref 获取' }}
+            {{ fetching ? '已提交，等待结果…' : '从网络获取信息' }}
           </button>
           <button class="btn btn-sm btn-outline" :disabled="loading" @click="reload">刷新</button>
         </div>
@@ -32,6 +33,10 @@
           <span class="meta-label">抓取时间</span>
           <span class="meta-value">{{ formatTime(data.modified_at) }}</span>
         </div>
+        <div class="record-meta" v-if="sourceLabel">
+          <span class="meta-label">数据来源</span>
+          <span class="meta-value">{{ sourceLabel }}</span>
+        </div>
 
         <table class="kv-table" v-if="summaryEntries.length">
           <tr v-for="entry in summaryEntries" :key="entry.label">
@@ -39,7 +44,7 @@
             <td>{{ entry.value }}</td>
           </tr>
         </table>
-        <p v-else class="empty-hint">Crossref 记录中没有可展示的字段（可查看原始 JSON）。</p>
+        <p v-else class="empty-hint">记录中没有可展示的字段（可查看原始 JSON）。</p>
 
         <details class="raw-block">
           <summary>原始 JSON（{{ rawSize }}）</summary>
@@ -57,7 +62,7 @@
 import { computed, ref, watch } from 'vue'
 import CollapsiblePanel from '@/components/CollapsiblePanel.vue'
 import { getCrossrefRecord } from '@/api/documents'
-import { crossrefDocument } from '@/api/pipeline'
+import { fetchNetworkMeta } from '@/api/pipeline'
 import { useToast } from '@/composables/useToast'
 import { useTokenStore } from '@/stores/token'
 import type { CrossrefRecordResponse } from '@/types/document'
@@ -77,6 +82,17 @@ const opened = ref(false)
 const badge = computed(() => {
   if (!data.value) return ''
   return data.value.exists ? '已保存' : '未获取'
+})
+
+/** 数据来源（arXiv / Crossref）：优先用记录里的 source，老记录没有就按 parsed.source 猜 */
+const sourceLabel = computed(() => {
+  if (!data.value?.exists) return ''
+  const source = data.value.source
+  if (source === 'arxiv') return 'arXiv'
+  if (source === 'crossref') return 'Crossref'
+  const parsedSource = String(data.value.parsed?.source ?? '').toLowerCase()
+  if (parsedSource.includes('arxiv')) return 'arXiv'
+  return 'Crossref'
 })
 
 const fileName = computed(() => {
@@ -171,32 +187,32 @@ async function reload() {
     data.value = await getCrossrefRecord(props.docId)
   } catch (e) {
     const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || 'Crossref 记录加载失败'
+    error.value = detail || '网络元数据记录加载失败'
   } finally {
     loading.value = false
   }
 }
 
-/** 触发后台 Crossref 获取任务，并轮询等待记录出现 */
-async function fetchFromCrossref() {
+/** 触发后台「从网络获取元数据」任务（arXiv / Crossref），并轮询等待记录出现 */
+async function fetchFromNetwork() {
   if (fetching.value) return
   fetching.value = true
   try {
-    await crossrefDocument(props.docId)
-    showInfo('已提交 Crossref 获取任务')
+    await fetchNetworkMeta(props.docId)
+    showInfo('已提交网络元数据获取任务')
     for (let i = 0; i < 5; i++) {
       await new Promise(resolve => setTimeout(resolve, 2000))
       const res = await getCrossrefRecord(props.docId)
       if (res.exists) {
         data.value = res
-        showSuccess('已获取 Crossref 记录')
+        showSuccess(`已获取${res.source === 'arxiv' ? ' arXiv' : ' Crossref'} 记录`)
         return
       }
     }
     showInfo('尚未获取到记录，可稍后点「刷新」查看')
   } catch (e) {
     const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    showError(detail || 'Crossref 获取失败')
+    showError(detail || '网络元数据获取失败')
   } finally {
     fetching.value = false
   }
@@ -205,7 +221,7 @@ async function fetchFromCrossref() {
 async function copyRaw() {
   try {
     await navigator.clipboard.writeText(rawJson.value)
-    showSuccess('已复制 Crossref JSON')
+    showSuccess('已复制记录 JSON')
   } catch {
     showError('复制失败')
   }

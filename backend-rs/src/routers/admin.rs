@@ -1083,7 +1083,10 @@ impl Drop for CrossrefFillGuard {
     }
 }
 
-/// POST /assist/api/admin/fill-crossref —— 按 DOI 重新抓取 Crossref 元数据并写回。
+/// POST /assist/api/admin/fill-crossref —— 按 DOI 重新抓取**网络元数据**并写回。
+///
+/// 数据源由 DOI 决定：`10.48550/arXiv.*` 走 arXiv 接口，其余走 Crossref
+/// （与单篇的「从网络获取元数据」同一条路径，见 `pipeline::run_network_override`）。
 ///
 /// **非阻塞**：请求立即返回，后台**逐个串行**执行（每条 = 一次 Crossref 查询 →
 /// 写 `crossref_path` 原始记录 → 覆盖式回填元数据），进度见「活跃任务」。
@@ -1104,7 +1107,7 @@ async fn fill_crossref_records(
         .is_err()
     {
         return Json(json!({
-            "detail": "Crossref 补齐已在后台执行中，请等待完成",
+            "detail": "网络元数据补齐已在后台执行中，请等待完成",
             "started": false,
         }));
     }
@@ -1122,7 +1125,7 @@ async fn fill_crossref_records(
         {
             Ok(v) => v,
             Err(e) => {
-                tracing::warn!("Crossref 补齐：查询带 DOI 的文档失败: {}", e);
+                tracing::warn!("网络元数据补齐：查询带 DOI 的文档失败: {}", e);
                 return;
             }
         };
@@ -1145,7 +1148,7 @@ async fn fill_crossref_records(
 
         let total = targets.len() as i64;
         tracing::info!(
-            "开始补齐 Crossref 元数据（{}）：共 {} 条，逐个串行执行",
+            "开始补齐网络元数据（{}）：共 {} 条，逐个串行执行",
             if only_missing { "只补缺失" } else { "全量重捓" },
             total
         );
@@ -1161,7 +1164,7 @@ async fn fill_crossref_records(
                 doc_id,
                 "crossref",
                 &format!(
-                    "补齐 Crossref：第 {}/{} 条（已写入 {}，无记录 {}）",
+                    "补齐网络元数据：第 {}/{} 条（已写入 {}，无记录 {}）",
                     idx + 1,
                     total,
                     filled,
@@ -1175,7 +1178,7 @@ async fn fill_crossref_records(
             }
             prev_doc_id = Some(doc_id);
 
-            if crate::routers::pipeline::run_crossref_override(
+            if crate::routers::pipeline::run_network_override(
                 db.clone(),
                 settings.clone(),
                 doc_id,
@@ -1192,7 +1195,7 @@ async fn fill_crossref_records(
         }
 
         tracing::info!(
-            "Crossref 补齐完成：共 {} 条，写入 {} 条，Crossref 无记录 {} 条",
+            "网络元数据补齐完成：共 {} 条，写入 {} 条，无记录 {} 条",
             total,
             filled,
             no_result
