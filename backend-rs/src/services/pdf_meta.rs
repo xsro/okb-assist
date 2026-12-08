@@ -915,6 +915,11 @@ pub(crate) struct TextLine {
 }
 
 /// 编译一次、复用多次的正则
+///
+/// ⚠ **同一个 `OnceLock` 只能配一个 pattern**：先调用的那次把它编译死，之后传的 pattern
+/// 会被默默忽略（真踩过：`RE_DOI_PLAIN` 在 `join_wrapped_doi_lines` 里先被短 pattern
+/// `10\.\d{4,9}/` 初始化，于是 `scan_doi` 里的长 pattern 实际是短的那个，
+/// `10.1016/j.automatica.2016.11.006` 只抽成 `10.1016/`）。要新 pattern 就另开一个 `OnceLock`。
 fn re<'a>(cell: &'a OnceLock<regex::Regex>, pattern: &str) -> &'a regex::Regex {
     cell.get_or_init(|| regex::Regex::new(pattern).expect("内置正则应可编译"))
 }
@@ -937,6 +942,8 @@ static RE_DOI_PLAIN: OnceLock<regex::Regex> = OnceLock::new();
 static RE_DOI_SPACED: OnceLock<regex::Regex> = OnceLock::new();
 static RE_DOI_GLUE: OnceLock<regex::Regex> = OnceLock::new();
 static RE_DOI_EXACT: OnceLock<regex::Regex> = OnceLock::new();
+static RE_DOI_FOREIGN_LABEL: OnceLock<regex::Regex> = OnceLock::new();
+static RE_DOI_FOREIGN_TAIL: OnceLock<regex::Regex> = OnceLock::new();
 static RE_MASK_LINE: OnceLock<regex::Regex> = OnceLock::new();
 static RE_MASK_DOI: OnceLock<regex::Regex> = OnceLock::new();
 static RE_MASK_CODE: OnceLock<regex::Regex> = OnceLock::new();
@@ -1969,7 +1976,7 @@ fn join_wrapped_doi_lines(text: &str) -> String {
         let can_join = !pending.is_empty()
             && ends_at_doi_break(&pending)
             && is_doi_only_line(t)
-            && re(&RE_DOI_PLAIN, r"10\.\d{4,9}/").is_match(&pending);
+            && re(&RE_DOI_HEAD, r"10\.\d{4,9}/").is_match(&pending);
         if can_join {
             pending.push_str(t.trim());
             continue;
@@ -1987,18 +1994,83 @@ fn join_wrapped_doi_lines(text: &str) -> String {
     out
 }
 
+/// 取 `idx` 所在的整行（用来判断这个 DOI 是不是「另一篇文献的 DOI」）
+fn line_around(text: &str, idx: usize) -> &str {
+    let idx = idx.min(text.len());
+    let start = text[..idx].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    let end = text[idx..].find('\n').map(|p| idx + p).unwrap_or(text.len());
+    &text[start..end]
+}
+
+/// 这一行是否把 DOI 明确标注成**别的文献**的 DOI（`DOI of original article:` 等）
+///
+/// 评论 / 勘误 / 回复 / 答复类 PDF（Elsevier 的 Correspondence、Springer 的 Comment）首页常有一行
+/// `DOI of original article: http://dx.doi.org/10.xxxx`，而**本篇自己的 DOI** 往往排在它后面
+/// （Elsevier 版权页脚那一行 `http://dx.doi.org/10.xxxx`）。不做这层过滤时「取文本里第一个 DOI」
+/// 会稳定取到**原文**的 DOI，接着 Crossref 回填的题名/作者/年份/卷期页全是另一篇的
+/// （实测样本：`Comments on “Global stabilization of rigid formations in the plane”`，
+/// 抽出 `10.1016/j.automatica.2013.01.057`，正确值是 `10.1016/j.automatica.2016.11.006`）。
+///
+/// 整篇只有别人的 DOI 时宁可返回 `None`（让调用方不写 DOI / 不跑 Crossref），
+/// 也不要交出一份别人的 DOI。
+fn is_foreign_doi_line(line: &str) -> bool {
+    // 英文：`DOI of original article` / `related article` / `commented-on paper` …
+    // 中文：「原文 DOI」「参考文献 DOI」「被引文献 DOI」…
+    re(
+        &RE_DOI_FOREIGN_LABEL,
+        r"(?i)(?:doi\s*(?:of|for)\s*)?(?:the\s+)?(?:original|related|referenced|preceding|accompanying|commented[- ]?on|discussed|previous|parent|associated|cited|source)\s+(?:article|paper|work|publication|letter|comment|review|chapter|erratum|correction|study|report)\b|(?:原文|原文献|原论文|原著|原始文献|相关文献|参考文献|引用文献|被引文献|被评论文献|所评论[的]?|评论对象|对应文献)\s*(?:的)?\s*doi",
+    )
+    .is_match(line)
+}
+
+/// 标签被折成两行时上一行以 `original` / `原文` 这类词结尾（`DOI of original` + `article: 10.xxxx`）
+fn is_foreign_doi_label_tail(prev: &str) -> bool {
+    re(
+        &RE_DOI_FOREIGN_TAIL,
+        r"(?i)(?:original|related|referenced|preceding|accompanying|commented[- ]?on|discussed|previous|parent|associated|cited|source|原文|原文献|原论文|相关文献|参考文献|引用文献|被引文献|评论对象)\s*$",
+    )
+    .is_match(prev.trim_end())
+}
+
+/// `idx` 处的 DOI 是否被标注成「别的文献的 DOI」（本级 + 折行的标签都算）
+fn foreign_doi_at(text: &str, idx: usize) -> bool {
+    if is_foreign_doi_line(line_around(text, idx)) {
+        return true;
+    }
+    let start = text[..idx.min(text.len())]
+        .rfind('\n')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    match text[..start].strip_suffix('\n') {
+        Some(prev_tail) => {
+            let prev_start = prev_tail.rfind('\n').map(|p| p + 1).unwrap_or(0);
+            is_foreign_doi_label_tail(&prev_tail[prev_start..])
+        }
+        None => false,
+    }
+}
+
 /// 从文本里扫 DOI，兼容「10. 19942/j. issn. …」这种被空格拆开的排版
 pub(crate) fn scan_doi(text: &str) -> Option<String> {
     // 先把折行的 DOI 拼回来（否则 `10.3969/j.` + `issn.1007-…` 只会抽到前半截）
     let joined = join_wrapped_doi_lines(text);
     let text = joined.as_str();
-    if let Some(m) = re(&RE_DOI_PLAIN, r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+").find(text) {
+    // 逐个候选往下找：第一个候选可能是「原文的 DOI」（见 `is_foreign_doi_line`），要跳过
+    for m in re(&RE_DOI_PLAIN, r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+").find_iter(text) {
+        if foreign_doi_at(text, m.start()) {
+            continue;
+        }
         let extended = extend_doi_over_space(m.as_str(), &text[m.end()..]);
-        return normalize_doi(&extended);
+        if let Some(doi) = normalize_doi(&extended) {
+            return Some(doi);
+        }
     }
     let lines: Vec<&str> = text.lines().collect();
     for (i, line) in lines.iter().enumerate() {
         if !line.contains("10.") {
+            continue;
+        }
+        if is_foreign_doi_line(line) || (i > 0 && is_foreign_doi_label_tail(lines[i - 1])) {
             continue;
         }
         // 排版常把 DOI 从「/」「-」处折断（`doi: 10.1360/` + `SST-2023-0410`），先拼回一行再匹配
@@ -3023,6 +3095,46 @@ mod tests {
         assert_eq!(
             scan_doi("doi: 10. 19942/j. issn. 1000-1239").as_deref(),
             Some("10.19942/j.issn.1000-1239")
+        );
+    }
+
+    #[test]
+    fn scan_doi_skips_doi_of_original_article() {
+        // 实测样张（Automatica 77 (2017) 393–396 的 Comments）：首页先出现「DOI of original article」
+        // （Tian & Wang 2013 的 DOI），本篇自己的 DOI 在版权页脚；旧实现取第一个 → 拿错 DOI。
+        let text = "Correspondence\n\nComments on Global stabilization of rigid formations in the plane\n\n\
+DOI of original article: http://dx.doi.org/10.1016/j.automatica.2013.01.057.\n\n\
+The material in this paper was not presented at any conference.\n\n\
+http://dx.doi.org/10.1016/j.automatica.2016.11.006\n0005-1098/© 2016 Elsevier Ltd. All rights reserved.\n";
+        assert_eq!(
+            scan_doi(text).as_deref(),
+            Some("10.1016/j.automatica.2016.11.006")
+        );
+    }
+
+    #[test]
+    fn scan_doi_skips_chinese_original_article_label() {
+        let text = "原文 DOI：10.1016/j.automatica.2013.01.057\ndoi: 10.1360/SST-2023-0410\n";
+        assert_eq!(scan_doi(text).as_deref(), Some("10.1360/SST-2023-0410"));
+    }
+
+    #[test]
+    fn scan_doi_only_returns_none_when_only_foreign_doi() {
+        // 整篇只提了别人的 DOI ⇒ 宁可不给，也不要让 Crossref 按别人的 DOI 回填元数据
+        assert_eq!(
+            scan_doi("DOI of original article: http://dx.doi.org/10.1016/j.automatica.2013.01.057.")
+                .as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn scan_doi_keeps_ordinary_copyright_footer() {
+        // 常规页脚的 DOI 行不能被误判成「别人的 DOI」
+        let text = "http://dx.doi.org/10.1016/j.automatica.2016.11.006\n© 2016 Elsevier Ltd. All rights reserved.\n";
+        assert_eq!(
+            scan_doi(text).as_deref(),
+            Some("10.1016/j.automatica.2016.11.006")
         );
     }
 }

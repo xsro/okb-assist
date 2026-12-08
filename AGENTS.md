@@ -468,6 +468,17 @@ PDF 相关能力（元数据/Info 字典/正文抽取、PDF 信息报告、**PDF
   并且 `apply_labels` 的 `doi:` 行内标签只接受「后缀 ≥4 位」的完整 DOI、用 `entry().or_insert()`
   不覆盖已扫出的结果 —— 否则会退化成 `10.3969/j` 这种半截值（DOI 指纹与去重就全对不上）。
   先在首页行里找，再在「参考文献之前」的全文里找（避免抓到参考文献的 DOI）。
+- **「别人的 DOI」必须跳过**：评论 / 勘误 / 回复类 PDF（Elsevier 的 Correspondence、Springer 的 Comment）
+  首页有一行 `DOI of original article: http://dx.doi.org/10.xxxx`，**本篇自己的 DOI** 往往在它后面
+  （版权页脚）。`scan_doi()` 因此改成「逐个候选往下找」，`is_foreign_doi_line()` / `is_foreign_doi_label_tail()`
+  命中 `DOI of original/related/commented-on … article`、`原文/原文献/参考文献 DOI` 等标签的行（含标签折行、
+  落在上一行的情况）一律跳过；**整篇只有别人的 DOI 时返回 `None`**，让调用方不写 DOI、不跑 Crossref ——
+  交出别人的 DOI 会让 Crossref 把题名/作者/年份/卷期页全写成另一篇的（实测样张：Automatica 的
+  `Comments on “Global stabilization of rigid formations in the plane”` 被抽成原文的
+  `10.1016/j.automatica.2013.01.057`，正确值是 `10.1016/j.automatica.2016.11.006`）。
+- **同一个 `OnceLock` 只能配一个 pattern**（`re()` 只认第一次传入的那个）：`RE_DOI_PLAIN` 曾在
+  `join_wrapped_doi_lines()` 里先被短 pattern `10\.\d{4,9}/` 初始化，于是 `scan_doi()` 的长 pattern 实际是短的，
+  只能抽出 `10.1016/` 这种半截值。判断「有没有 `10.xxxx/`」请用 `RE_DOI_HEAD`，要新 pattern 就新开 `OnceLock`。
 - 摘要/关键词先扫首页版面，没有再看全文行序（「网络首发」的摘要常在正文第 2 页）；双栏版式下宁可放弃，也不要拼出「关键词+正文」的垃圾。
 
 引擎差异：`config.json` 的 `pdf.engine = "mupdf"` 时拿不到逐行字号，第 3 层退化为第 4 层（行序兜底），
