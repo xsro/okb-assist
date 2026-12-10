@@ -89,7 +89,7 @@ cargo build --release
 | `frontend/src/stores/` | Pinia 存储：`pipeline.ts`、`toast.ts`、`token.ts`、`error.ts` |
 | `frontend/src/composables/` | 组合式函数：`useToast.ts`、`useRequireToken.ts`、`useResponsive.ts`、`usePagination.ts`、`useDebounce.ts` |
 | `frontend/src/types/` | TypeScript 类型定义：`document.ts`、`config.ts`、`pipeline.ts` |
-| `frontend/src/utils/` | 工具：`mathRenderer.ts`（KaTeX/MathJax 公式渲染）、`wosQuery.ts`（WoS 检索式：字段标签表 / 解析校验 / 高亮，检索式真相在后端） |
+| `frontend/src/utils/` | 工具：`mathRenderer.ts`（KaTeX/MathJax 公式渲染）、`wosQuery.ts`（WoS 检索式：字段标签表 / 解析校验 / 高亮，检索式真相在后端）、`okbRef.ts`（笔记里的 `OKB #id` → 文献详情页链接，跳过代码块/行内代码/已有链接）、`markdownOutline.ts`（Markdown 标题大纲 + 行号，笔记「大纲」与用户文档页共用）、`docType.ts`、`docStatus.ts` |
 | `frontend/src/api/` | API 客户端：`client.ts`、`documents.ts`、`pipeline.ts`、`chat.ts`、`admin.ts`、`config.ts` |
 | `frontend/src/docs/` | 用户文档清单与加载器：`userDocs.ts`（`DOC_GROUPS` 分组/顺序/标题、`loadDocContent()` 用 `import.meta.glob('../../public/docs/*.md', { query: '?raw' })` 惰性读原文、`rawDocUrl()`） |
 | `frontend/` | **Vue 3 + TypeScript SPA 前端**（Vite 8 构建，输出到 `frontend/dist/`，包管理器 `pnpm`） |
@@ -451,9 +451,26 @@ PDF 相关能力（元数据/Info 字典/正文抽取、PDF 信息报告、**PDF
 | PUT | `/assist/api/notes/:id` | 保存（`{title?, content?, permission?, base_updated_at?}`；内容受编辑权限约束，权限只允许创建者/管理员改） |
 | DELETE | `/assist/api/notes/:id` | 删除（创建者或管理员） |
 
-- 前端 `views/NotesView.vue`（导航「笔记」，`/assist/notes`）：左列表（搜索 / 只看我的 / 权限徽标）+ 右正文；
-  编辑态用 `AceEditor`（自带 Markdown 分屏预览），阅读态用 `MarkdownViewer`（KaTeX）；
+- 前端 `views/NotesView.vue`（路由 `/assist/notes/:id(\d+)?`，导航「笔记」）：左列表（搜索 / 只看我的 / 权限徽标）+ 右正文；
+  **阅读优先**：打开笔记默认阅读态（`MarkdownViewer` + KaTeX），只有点「编辑」才进编辑态
+  （`AceEditor` 自带 Markdown 分屏预览），保存成功后自动回到阅读态；新建笔记直接进编辑态。
+  **URL 是打开哪篇笔记的真相**：`/assist/notes/<id>`（列表态 `/assist/notes`），点开笔记/保存出新 id
+  用 `router.push`（后退可回上一篇），新建/删除等状态变化用 `router.replace`；直接打开带 id 的地址、
+  前进/后退都按 `route.params.id` 载入（不存在/无权限时退回列表态），`onBeforeRouteUpdate` 先确认未保存草稿，
+  取消则地址停在原处（vue-router 会回滚 popstate）。**新增入口不要绕过 `syncUrl()` / `loadNote()`**。
   移动端（≤768px）列表与正文二选一；有未保存修改时切笔记/离页/关标签页都会先确认。
+  **左侧栏可整体收起 + 两个页签**：「◀ 侧栏」切换 `sidebarOpen`（桌面，写 `localStorage.okb_notes_sidebar_open`），移动端同一个按钮改的是 `listOpen`；
+  可见性统一走 `panelVisible`（桌面看 `sidebarOpen`、移动端看 `listOpen`），**折叠时只改 CSS 不行** ——
+  `v-show` 不隐列宽，必须同时给 `.nv-body` 加 `no-sidebar`（`grid-template-columns: minmax(0, 1fr)`）。
+  页签「列表 / 大纲」写 `localStorage.okb_notes_side_mode`；大纲来自 `utils/markdownOutline.ts::extractMarkdownHeadings()`
+  （与 `DocsView` 的标题扫描共用同一份实现，文档站传 `maxLevel = 4` 与它只渲染 h1–h4 对齐），
+  编辑态用草稿实时算；跳转在阅读态是「只滚 `.nv-preview`」（**不要用 `scrollIntoView`**：它会连带滚动整个页面，顶栏被盖住），
+  编辑态走 `AceEditor.revealLines()`；`onPreviewScroll` 做滚动高亮（阈值 +20px，顶部尚未到第一个标题时算第 0 条）。
+- **`OKB #id` 自动成链**（只在阅读态渲染时做，**不写回笔记**）：`frontend/src/utils/okbRef.ts::linkifyOkbRefs()`
+  把普通文本 `OKB #123` 转成 `[OKB #123](/assist/detail/123)`，`NotesView` 用 `computed` 算出行 `previewContent` 再交给
+  `MarkdownViewer`；预览容器上的 `onPreviewClick` 把站内 `/assist/*` 链接拦成 `router.push`（不整页刷新）。
+  转换会跳过围栏代码块、行内代码、已有链接/图片、`<…>` 标签与「前后非边界」的情况，只认大写 `OKB`；
+  **要改语法/规则就改 `okbRef.ts`**（纯函数、无 Vue 依赖），不要另写一份正则。
 - 用户文档：`frontend/public/docs/notes.md`（**讲用户怎么用**，设计/取舍留在本节）。
 
 ### PDF 元数据启发式抽取（`services/pdf_meta.rs`）
@@ -1032,7 +1049,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `/assist/config` | `ConfigView.vue` | 配置页（内含两个 tab：**服务配置** / **用户管理**——用户管理由 `UsersView.vue` 以 `embedded` 模式渲染） | admin |
 | `/assist/drive` | `DriveView.vue` | 网盘：我的网盘 + 公有文件夹（列目录/上传/下载/预览/重命名/移动/删除） | 全部 |
 | `/assist/drive/admin` | `DriveAdminView.vue` | 网盘管理：开关/单文件上限/默认配额、公有文件夹与角色阈值、逐用户配额 | admin |
-| `/assist/notes` | `NotesView.vue` | 笔记：Markdown 编辑（AceEditor 分屏预览）+ 三档编辑权限（不可编辑 / 仅创建者 / 所有人），管理员可改可删 | 全部 |
+| `/assist/notes/:id(\d+)?` | `NotesView.vue` | 笔记：Markdown 阅读（默认）→ 点「编辑」才进 AceEditor 分屏编辑，三档编辑权限（不可编辑 / 仅创建者 / 所有人），管理员可改可删。左侧栏可整体收起，页签切「列表 / 大纲」（大纲点击跳转 + 滚动高亮）。**地址栏带当前笔记 id**（`/assist/notes/12`，列表态 `/assist/notes`）：点开笔记用 `push`（后退回上一篇），保存/删除等状态变化用 `replace`；直接打开带 id 的地址、前进/后退都按 URL 载入，脏草稿时先确认 | 全部 |
 | `/assist` | `HomeView.vue` | 文献列表（桌面表格/移动卡片 + 列管理 + 高级搜索） | 全部 |
 | `/assist/detail/:id` | `DetailView.vue` | 文档详情（元信息 + PDF 元信息 / Crossref 记录 / 引用条目三个懒加载折叠区）。**访客可读**（路由 `meta.allowGuest`）：只显示书目信息 + 摘要，隐藏操作按钮/PDF 元信息等并给登录提示 | 全部（含访客） |
 | `/assist/doi/:doi(.*)?` | `DoiResolveView.vue` | **DOI 短链跳转**：按 DOI 查出 `id` 后 `replace` 到详情页；解析不到/DOI 为空时给出提示 + doi.org / 检索入口。DOI 带 `/`，故用 `(.*)?` 收整段余量（也兼容 `%2F`） | 全部（含访客） |
@@ -1061,7 +1078,8 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 - **导航元数据不在 Markdown 里**：分组 / 顺序 / 标题 / 简介写在 `DOC_GROUPS`，新增文档 = 放一个 `.md` + 加一条
   `{ slug, file, title, desc }`。`DOC_INDEX` 是扁平清单（决定上一篇 / 下一篇）。
 - **渲染**：复用 `MarkdownViewer`（KaTeX 公式、代码高亮、表格样式由本页 `:deep()` 覆盖）。
-- **标题 id 与右侧目录**：marked 不生成 heading id，所以 `extractHeadings()` 先从源码解析标题（跳过代码块里的 `#`），
+- **标题 id 与右侧目录**：marked 不生成 heading id，所以标题列表由 `utils/markdownOutline.ts::extractMarkdownHeadings()`
+  从源码扫出（**跳过代码块**，传 `maxLevel = 4` 与本页只渲染 h1–h4 对齐，笔记「大纲」用的是同一份实现），
   再在 `MutationObserver` 里按**同一顺序**给 DOM 里的 `h1–h4` 补 id —— 不要改成「用 textContent 重新 slug」，
   含反引号 / 加粗的标题会算错。`scroll-margin-top: 72px` 用于避开 sticky 顶栏。
 - **站内链接**：点击 `.md` 互链（`./x.md`、`x.md`、`/assist/docs/x.md`）被 `onClick` 拦成路由跳转

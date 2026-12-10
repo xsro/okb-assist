@@ -69,7 +69,9 @@ const routes = [
     meta: { title: '网盘管理', requiresAdmin: true }
   },
   {
-    path: '/assist/notes',
+    // 打开某篇笔记时地址栏带 id（`/assist/notes/12`，列表态 `/assist/notes`），
+    // 便于刷新 / 收藏 / 把链接发给别人；`\d+` 限定只收数字，其余路径不匹配本路由
+    path: '/assist/notes/:id(\\d+)?',
     name: 'notes',
     component: () => import('@/views/NotesView.vue'),
     meta: { title: '笔记' }

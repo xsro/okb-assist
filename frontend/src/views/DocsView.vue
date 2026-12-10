@@ -93,6 +93,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
 import { useResponsive } from '@/composables/useResponsive'
+import { extractMarkdownHeadings } from '@/utils/markdownOutline'
 import {
   DOC_GROUPS,
   DOC_INDEX,
@@ -131,17 +132,7 @@ const next = computed(() =>
 )
 
 // ── Markdown → 目录（跳过代码块里的 `#` 注释） ──────────────
-function stripInline(text: string): string {
-  return text
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/`([^`]*)`/g, '$1')
-    .replace(/\*\*(.+?)\*\*/g, '$1')
-    .replace(/\*(.+?)\*/g, '$1')
-    // 不要动 `_`：工具名大多是 `get_document_info` 这种下划线命名，当强调语法会被删掉
-    .replace(/\s+/g, ' ')
-    .trim()
-}
-
+// 标题扫描与行号提取在 `utils/markdownOutline.ts`（与笔记「大纲」共用同一份实现）
 function slugify(text: string): string {
   return text
     .toLowerCase()
@@ -151,25 +142,14 @@ function slugify(text: string): string {
 }
 
 function extractHeadings(md: string): TocEntry[] {
-  const out: TocEntry[] = []
   const used = new Map<string, number>()
-  let inFence = false
-  for (const line of md.split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence) continue
-    const m = /^(#{1,4})\s+(.*)$/.exec(line)
-    if (!m) continue
-    const text = stripInline(m[2])
-    if (!text) continue
-    const base = slugify(text) || `section-${out.length + 1}`
+  // 本页只渲染 h1–h4，所以扫描也止于 4 级，保证下标与 DOM 里的标题一一对应
+  return extractMarkdownHeadings(md, 4).map((h, i) => {
+    const base = slugify(h.text) || `section-${i + 1}`
     const dup = used.get(base) || 0
     used.set(base, dup + 1)
-    out.push({ id: dup ? `${base}-${dup}` : base, text, level: m[1].length })
-  }
-  return out
+    return { id: dup ? `${base}-${dup}` : base, text: h.text, level: h.level }
+  })
 }
 
 /** 给渲染出来的标题补 id（marked 不生成 id），并给外链加 target=_blank */
