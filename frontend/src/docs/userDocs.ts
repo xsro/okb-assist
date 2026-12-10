@@ -43,6 +43,12 @@ export const DOC_GROUPS: UserDocGroup[] = [
         title: '用户网盘',
         desc: '私有目录 + 公有文件夹、配额与只读规则',
       },
+      {
+        slug: 'notes',
+        file: 'notes.md',
+        title: '笔记',
+        desc: 'Markdown 速记与三档编辑权限（不可编辑 / 仅创建者 / 所有人）',
+      },
     ],
   },
   {

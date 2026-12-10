@@ -305,6 +305,7 @@ fn create_app(
         .merge(routers::admin::router())
         .merge(routers::config::router())
         .merge(routers::chat::router())
+        .merge(routers::notes::router())
         .merge(routers::openapi::router())
         .merge(routers::auth::router())
         .merge(routers::users::router())

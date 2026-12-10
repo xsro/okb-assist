@@ -71,7 +71,7 @@ cargo build --release
 | `backend-rs/src/users.rs` | 用户存储（`config.json` 的 `users` 段，Argon2id 密码、sha256 令牌、最后管理员不变量） |
 | `backend-rs/src/session.rs` | 服务端会话表（`sess_…`，内存态，7 天滑动续期） |
 | `backend-rs/src/logger.rs` | 三路日志：文件 + 控制台 + **进程内环形缓冲**（实时日志数据源，见易错点 22） |
-| `backend-rs/src/routers/` | 路由组：`documents.rs`、`pipeline.rs`、`chat.rs`、`admin.rs`、`config.rs`、`auth.rs`、`users.rs`、`drive.rs`、`openapi.rs`、`mod.rs` |
+| `backend-rs/src/routers/` | 路由组：`documents.rs`、`pipeline.rs`、`chat.rs`、`admin.rs`、`config.rs`、`auth.rs`、`users.rs`、`drive.rs`、`notes.rs`、`openapi.rs`、`mod.rs` |
 | `backend-rs/src/services/drive.rs` | 用户网盘：路径安全、角色阈值、配额统计、目录列举、Content-Type 推断 |
 | `backend-rs/src/services/pdf_engine.rs` | PDF 解析引擎运行时选择（`mutool` 命令行 / 内置 `mupdf`，含能力兜底） |
 | `backend-rs/src/services/` | 后端适配器：`bibtex.rs`（BibTeX 解析 / LaTeX 还原）、`doc_type.rs`（**文档类型唯一词表**：归一化 / 标准列表 / Crossref 映射，见下方「文档类型词表」）、`file_state.rs`（文件事实 → 文献状态推导 + 运行时状态注册表 + 三态/PDF 健康 SQL 条件）、`llm.rs`（LLM/Embedding，支持 ollama 原生与 openai 兼容协议）、`qdrant.rs`、`mineru.rs`、`grep_search.rs`、`crossref.rs`、`arxiv.rs`（**arXiv 元数据唯一实现**：arXiv id/DOI 互转 + Atom 接口抓取，见「arXiv 支持」一节）、`pdf_meta.rs`、`citation.rs`（BibTeX / GB/T 7714 引用条目）、`vector_db.rs`、`datalab.rs`、`query_parser.rs`（**检索式唯一解析器**：WoS 风格词法/语法分析 → AST → SQL，见易错点 29）、`journal_alias.rs`（**期刊别名唯一实现**：缩写 → 多个期刊全名，见「期刊别名」一节）、`chat_store.rs`（问答会话文件存取）、`dup_scan.rs`（**重复检测唯一实现**：标题归一化 + 内容词分块 + 分带 Levenshtein + 并查集聚类，结果原子写入 `tmp_folder_path`，见「重复检测」一节）、`image_cache.rs`（图片按条目 LRU 缓存：seek 读中央目录 + 单条目，不整包读入）、`pdf_split.rs`（mutool 按页切分 PDF，供 MinerU 分片解析）、`fetch.rs`（大文件上传/下载兜底：无整体超时的客户端 + 流式落盘 + 重试 + 断点续传，见「解析结果包下载兜底」） |
@@ -96,7 +96,7 @@ cargo build --release
 | `frontend/dist/` | 前端构建产物（`index.html`、`assets/`），由后端 serving |
 | `data/` | 运行时数据（`okb_assist.db`、`_uploads/`、`tokens/`、`tmp/`（去重检测记录 `duplicate-scan.json`）等），由 `system.json` 模板决定路径；实际位置为 `backend-rs/data/`，已被 `backend-rs/.gitignore` 忽略 |
 | `document/` | **开发文档**（同时是 **docsify 文档站**，由 `system.json` 的 `static_dirs` 挂到 `/document`）：`index.html`（docsify 入口）、`README.md`（首页/索引）、`_sidebar.md`（左侧目录）、`_404.md`、`assets/`（自有样式与登录守卫）；内容页 `build.md`（部署构建）、`webdav-plan.md`（网盘 WebDAV 同步方案与 TODO）、`db-status-removal-plan.md`（文献状态去库化）、`datalab.to.md`、`openwebui.md`、`qdrant.md`、`udisks2-automount.md`、`mineru4/`、`skills/`。**面向使用者的说明不在这里**（见下一行） |
-| `frontend/public/docs/` | **用户文档（使用文档）** Markdown 原文：`user-management.md`（登录/令牌/用户管理）、`drive.md`（网盘）、`search.md`（高级搜索语法）、`mcp.md`（MCP 连接指南）、`mcp-tools.md`（工具列表）。`pnpm run build` 复制到 `dist/docs/`，可由后端直链 `/assist/docs/<file>.md`（`text/markdown`）；应用内在 `/assist/docs` 页渲染（见「用户文档页」）。导航顺序/标题在 `frontend/src/docs/userDocs.ts` |
+| `frontend/public/docs/` | **用户文档（使用文档）** Markdown 原文：`user-management.md`（登录/令牌/用户管理）、`drive.md`（网盘）、`notes.md`（笔记与编辑权限）、`search.md`（高级搜索语法）、`mcp.md`（MCP 连接指南）、`mcp-tools.md`（工具列表）。`pnpm run build` 复制到 `dist/docs/`，可由后端直链 `/assist/docs/<file>.md`（`text/markdown`）；应用内在 `/assist/docs` 页渲染（见「用户文档页」）。导航顺序/标题在 `frontend/src/docs/userDocs.ts` |
 
 ## 配置（JSON 文件，非环境变量）
 
@@ -422,6 +422,39 @@ PDF 相关能力（元数据/Info 字典/正文抽取、PDF 信息报告、**PDF
 - `views/DriveAdminView.vue`（`/assist/drive/admin`，admin）：网盘开关/单文件上限/默认配额、
   公有文件夹增删改（名称 + 读写阈值）、逐用户配额覆盖。
 - `api/drive.ts`、`types/drive.ts`；导航「网盘」（`/assist/drive/admin` 仅 admin 可见）。
+
+### 笔记（`routers/notes.rs` + `views/NotesView.vue`）
+
+轻量的 **Markdown 笔记**，与文献库/网盘完全独立（不入库、不解析、不进向量库）。
+
+- **可见性**：所有登录用户看到全部笔记（列表 + 正文），没有私有可见性。
+- **编辑权限（`notes.permission`，三档 + 唯一词表）**：
+  - `readonly`（不可编辑）：内容锁定 —— 除管理员外**任何人**都不能改标题/正文，**创建者也不能**；
+    但创建者/管理员仍可改权限（否则永久锁死）与删除；
+  - `owner`（默认，仅创建者可编辑）：创建者 + 管理员可改；
+  - `all`（所有人可编辑）：所有登录用户可改。
+- **删除**只允许创建者/管理员（`all` ≠ 所有人可删）；**改权限**只允许创建者/管理员。
+- **管理员是超级权限**：任何笔记都能改、能删、能改权限（`routers::notes` 的 `can_edit` / `can_delete`）。
+- **权限判定只在服务端**：列表/详情直接下发 `mine` / `can_edit` / `can_delete` 与 `permission_label`，
+  前端不再按角色重算（与 `doc_type` / `i18n` / `file_state` 同一套规矩）。
+- **存储**：SQLite `notes` 表（`database.rs::init()` 建表 + `idx_notes_updated_at` / `idx_notes_owner`），
+  正文上限 1 MiB；`updated_at` 用**毫秒** RFC3339（`notes::now_ts()`）—— 秒级时间戳下乐观并发形同虚设。
+- **乐观并发**：`PUT` 可带 `base_updated_at`，不一致返回 409 `{code:"conflict", updated_at}`；
+  不带 = 强制覆盖（前端「仍然覆盖」按钮）。
+- 接口（全部需登录，所有角色可用）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/assist/api/notes` | 列表：`?q=` 关键词（标题/正文，LIKE 已转义 `% _ \`）、`?mine=1`、`?permission=`、`?limit=&offset=`；响应含 `permissions` 词表 |
+| POST | `/assist/api/notes` | 新建（`{title?, content?, permission?}`，标题留空取正文首行；默认 `owner`） |
+| GET | `/assist/api/notes/:id` | 详情（含 `content`） |
+| PUT | `/assist/api/notes/:id` | 保存（`{title?, content?, permission?, base_updated_at?}`；内容受编辑权限约束，权限只允许创建者/管理员改） |
+| DELETE | `/assist/api/notes/:id` | 删除（创建者或管理员） |
+
+- 前端 `views/NotesView.vue`（导航「笔记」，`/assist/notes`）：左列表（搜索 / 只看我的 / 权限徽标）+ 右正文；
+  编辑态用 `AceEditor`（自带 Markdown 分屏预览），阅读态用 `MarkdownViewer`（KaTeX）；
+  移动端（≤768px）列表与正文二选一；有未保存修改时切笔记/离页/关标签页都会先确认。
+- 用户文档：`frontend/public/docs/notes.md`（**讲用户怎么用**，设计/取舍留在本节）。
 
 ### PDF 元数据启发式抽取（`services/pdf_meta.rs`）
 
@@ -999,6 +1032,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `/assist/config` | `ConfigView.vue` | 配置页（内含两个 tab：**服务配置** / **用户管理**——用户管理由 `UsersView.vue` 以 `embedded` 模式渲染） | admin |
 | `/assist/drive` | `DriveView.vue` | 网盘：我的网盘 + 公有文件夹（列目录/上传/下载/预览/重命名/移动/删除） | 全部 |
 | `/assist/drive/admin` | `DriveAdminView.vue` | 网盘管理：开关/单文件上限/默认配额、公有文件夹与角色阈值、逐用户配额 | admin |
+| `/assist/notes` | `NotesView.vue` | 笔记：Markdown 编辑（AceEditor 分屏预览）+ 三档编辑权限（不可编辑 / 仅创建者 / 所有人），管理员可改可删 | 全部 |
 | `/assist` | `HomeView.vue` | 文献列表（桌面表格/移动卡片 + 列管理 + 高级搜索） | 全部 |
 | `/assist/detail/:id` | `DetailView.vue` | 文档详情（元信息 + PDF 元信息 / Crossref 记录 / 引用条目三个懒加载折叠区）。**访客可读**（路由 `meta.allowGuest`）：只显示书目信息 + 摘要，隐藏操作按钮/PDF 元信息等并给登录提示 | 全部（含访客） |
 | `/assist/doi/:doi(.*)?` | `DoiResolveView.vue` | **DOI 短链跳转**：按 DOI 查出 `id` 后 `replace` 到详情页；解析不到/DOI 为空时给出提示 + doi.org / 检索入口。DOI 带 `/`，故用 `(.*)?` 收整段余量（也兼容 `%2F`） | 全部（含访客） |

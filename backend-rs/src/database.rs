@@ -131,6 +131,27 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
+        // ── 笔记（Markdown，独立于文献库）──────────────────
+        // 所有登录用户可见；每条笔记自带编辑权限（readonly / owner / all）。
+        // 权限判定唯一实现在 `routers::notes`，改规则只改那里。
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '',
+                owner_id TEXT NOT NULL DEFAULT '',
+                owner_name TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '',
+                permission TEXT NOT NULL DEFAULT 'owner',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            )
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         // ── 轻量迁移 ─────────────────────────────────
         // `CREATE TABLE IF NOT EXISTS` 不会给已有库补列，后加的列在这里逐个补齐。
         // 新增列时：同时改上面的建表语句，并在此追加一行。
@@ -224,6 +245,9 @@ impl Database {
             "CREATE INDEX IF NOT EXISTS idx_documents_pdf_size ON documents(pdf_size)",
             "CREATE INDEX IF NOT EXISTS idx_documents_fs_synced_at ON documents(fs_synced_at)",
             "CREATE INDEX IF NOT EXISTS idx_documents_pdf_health ON documents(pdf_health)",
+            // 笔记列表按 updated_at 倒序，关键词搜索走 LIKE（走不到索引，但量级小）
+            "CREATE INDEX IF NOT EXISTS idx_notes_updated_at ON notes(updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_notes_owner ON notes(owner_id)",
         ] {
             sqlx::query(ddl).execute(&self.pool).await?;
         }

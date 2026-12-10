@@ -28,6 +28,7 @@ const allNavItems = [
   { path: '/assist', label: '文献列表' },
   { path: '/assist/upload', label: '上传' },
   { path: '/assist/drive', label: '网盘' },
+  { path: '/assist/notes', label: '笔记' },
   { path: '/assist/tools', label: '工具' },
   { path: '/assist/docs', label: '文档' },
   { path: '/assist/admin', label: '监控' },

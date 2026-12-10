@@ -69,6 +69,12 @@ const routes = [
     meta: { title: '网盘管理', requiresAdmin: true }
   },
   {
+    path: '/assist/notes',
+    name: 'notes',
+    component: () => import('@/views/NotesView.vue'),
+    meta: { title: '笔记' }
+  },
+  {
     path: '/assist/docs/:slug?',
     name: 'docs',
     component: () => import('@/views/DocsView.vue'),
