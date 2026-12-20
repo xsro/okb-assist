@@ -73,7 +73,7 @@ export function getPublicDocument(id: number) {
 }
 
 /**
- * DOI → 文献 ID（`/assist/doi/{doi}` 短链换页用）。
+ * DOI → 文献 ID（`/assist/tool/doi/{doi}` 短链换页用）。
  *
  * 走 `public/` 前缀，未登录访客同样可用（需后端 `public_detail_enabled = true`，
  * 否则 401 由 axios 拦截器转成跳登录页、登录后回跳本短链继续解析）。

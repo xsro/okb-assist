@@ -145,6 +145,11 @@
       </div>
     </div>
 
+    <!-- DOI 查询（与 /assist/tool/doi/<doi> 短链页共用 DoiQueryPanel） -->
+    <div v-if="activeTab === 'doi'" class="tab-content">
+      <DoiQueryPanel />
+    </div>
+
     <!-- 问答（原独立的「问答」页，现并入工具页作为 tab） -->
     <div v-if="activeTab === 'chat'" class="tab-content">
       <ChatView embedded />
@@ -169,6 +174,7 @@ import { grepSearch, semanticSearch } from '@/api/documents'
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
 import McpConfigPanel from '@/components/McpConfigPanel.vue'
+import DoiQueryPanel from '@/components/DoiQueryPanel.vue'
 import FormulaEditorView from '@/views/FormulaEditorView.vue'
 import ChatView from '@/views/ChatView.vue'
 import type { SearchResult } from '@/types/document'
@@ -179,30 +185,31 @@ const { requireToken } = useRequireToken()
 const tabs = [
   { key: 'grep', label: '全文搜索' },
   { key: 'semantic', label: '语义搜索（暂未实现）' },
+  { key: 'doi', label: 'DOI 查询' },
   { key: 'chat', label: '问答' },
   { key: 'formula', label: '公式编辑' },
   { key: 'mcp', label: 'MCP 配置' }
 ]
 const activeTab = ref('grep')
 
-// 支持 ?tab=chat / ?tab=mcp 直达（旧的 /assist/chat、/assist/mcp-setup 路径重定向到这里）
+// 每个工具一个路径：`/assist/tool/<tool>`（旧的 `/assist/tools?tab=` 已在路由里重定向过来）
 const route = useRoute()
 const router = useRouter()
 const TAB_KEYS = tabs.map(t => t.key)
 watch(
-  () => route.query.tab,
-  (tab) => {
-    const key = typeof tab === 'string' ? tab : ''
-    if (TAB_KEYS.includes(key)) activeTab.value = key
+  () => route.params.tool,
+  (tool) => {
+    const key = typeof tool === 'string' ? tool : ''
+    activeTab.value = TAB_KEYS.includes(key) ? key : 'grep'
   },
   { immediate: true }
 )
 
-/** 切换 tab 时同步到地址栏，保证刷新 / 分享链接能回到同一个 tab */
+/** 切换 tab 时同步到地址栏，保证刷新 / 分享链接能回到同一个工具 */
 function selectTab(key: string) {
   activeTab.value = key
-  if (route.query.tab !== key) {
-    void router.replace({ path: route.path, query: { ...route.query, tab: key } })
+  if (route.params.tool !== key) {
+    void router.replace({ name: 'tool', params: { tool: key } })
   }
 }
 

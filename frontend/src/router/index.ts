@@ -1,6 +1,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useTokenStore } from '@/stores/token'
 
+/** 工具 tab 的合法 key（与 ToolsView 的 tabs 一致；旧的 `?tab=` 重定向也用它） */
+const TOOL_KEYS = ['grep', 'semantic', 'doi', 'chat', 'formula', 'mcp']
+
 const routes = [
   {
     path: '/',
@@ -26,7 +29,7 @@ const routes = [
   {
     // MCP 配置引导已并入「工具」页的 MCP 配置 tab；保留旧路径做重定向（书签/文档链接兼容）
     path: '/assist/mcp-setup',
-    redirect: { path: '/assist/tools', query: { tab: 'mcp' } }
+    redirect: { name: 'tool', params: { tool: 'mcp' } }
   },
   {
     path: '/assist',
@@ -43,12 +46,36 @@ const routes = [
     meta: { title: '文档详情', allowGuest: true }
   },
   {
-    // DOI 短链：/assist/doi/10.1038/s41586-020-2649-2 → 查库拿到 id 后替换成详情页。
-    // `(.*)?` 是因为 DOI 必然带 `/`（整段余量才算一个 DOI），同时兼容 %2F 写法。
+    // 旧 DOI 短链 `/assist/doi/<doi>` → 新地址 `/assist/tool/doi/<doi>`；
+    // 不带 DOI 的 `/assist/doi/` → 工具页的「DOI 查询」tab
     path: '/assist/doi/:doi(.*)?',
+    redirect: (to) => {
+      const raw = to.params.doi
+      const value = String(Array.isArray(raw) ? raw[0] : raw || '')
+      return value
+        ? { name: 'doiResolve', params: { doi: value } }
+        : { name: 'tool', params: { tool: 'doi' } }
+    }
+  },
+  {
+    // DOI 短链：/assist/tool/doi/10.1038/s41586-020-2649-2 → 查库拿到 id 后替换成详情页。
+    // `(.+)` 必须非空 —— 不带 DOI 的 `/assist/tool/doi` 留给工具页的「DOI 查询」tab；
+    // DOI 必然带 `/`，整段余量才算一个 DOI（同时兼容 `%2F` 写法）。
+    path: '/assist/tool/doi/:doi(.+)',
     name: 'doiResolve',
     component: () => import('@/views/DoiResolveView.vue'),
-    meta: { title: 'DOI 定位', allowGuest: true }
+    meta: { title: 'DOI 查询', allowGuest: true }
+  },
+  {
+    // 工具页：每个工具一个路径 `/assist/tool/<tool>`（取代原来的 `/assist/tools?tab=<tool>`）
+    path: '/assist/tool',
+    redirect: { name: 'tool', params: { tool: 'grep' } }
+  },
+  {
+    path: '/assist/tool/:tool',
+    name: 'tool',
+    component: () => import('@/views/ToolsView.vue'),
+    meta: { title: '工具面板' }
   },
   {
     path: '/assist/upload',
@@ -84,15 +111,18 @@ const routes = [
     meta: { title: '使用文档' }
   },
   {
+    // 旧工具页地址 `/assist/tools?tab=<tool>` → `/assist/tool/<tool>`（书签/文档链接兼容）
     path: '/assist/tools',
-    name: 'tools',
-    component: () => import('@/views/ToolsView.vue'),
-    meta: { title: '工具面板' }
+    redirect: (to) => {
+      const tab = typeof to.query.tab === 'string' ? to.query.tab : ''
+      // query: {} 显式清空，不然 `?tab=` 会跟着带到新地址上
+      return { name: 'tool', params: { tool: TOOL_KEYS.includes(tab) ? tab : 'grep' }, query: {} }
+    }
   },
   {
     // 问答已并入「工具」页的问答 tab；保留旧路径做重定向（书签/文档链接兼容）
     path: '/assist/chat',
-    redirect: { path: '/assist/tools', query: { tab: 'chat' } }
+    redirect: { name: 'tool', params: { tool: 'chat' } }
   },
   {
     path: '/assist/admin',
@@ -186,6 +216,12 @@ router.beforeEach(async (to, _from, next) => {
   // 上传页面：admin 或 view-upload 可访问
   if (to.name === 'upload' && store.role !== 'admin' && store.role !== 'view-upload') {
     next('/assist')
+    return
+  }
+
+  // `/assist/tool/<未知工具>` → 回默认工具（不让页面空着）
+  if (to.name === 'tool' && !TOOL_KEYS.includes(String(to.params.tool))) {
+    next({ name: 'tool', params: { tool: 'grep' } })
     return
   }
 

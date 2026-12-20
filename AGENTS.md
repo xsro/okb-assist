@@ -185,7 +185,7 @@ cargo build --release
 
 三套模型配置相互独立，互不影响：
 
-- `llm.models`：**LLM 模型池**（数组，每项 `{name, protocol, url, key, model, tool_mode?}`）。前端「问答」tab（工具页 `/assist/tools?tab=chat`）用它在池中选择模型对话（见下方「问答（Chat）」）。`name` 用于其他配置引用；`tool_mode`（`auto`/`native`/`prompt`，缺省 `auto`）控制该模型的工具调用协议。
+- `llm.models`：**LLM 模型池**（数组，每项 `{name, protocol, url, key, model, tool_mode?}`）。前端「问答」tab（工具页 `/assist/tool/chat`）用它在池中选择模型对话（见下方「问答（Chat）」）。`name` 用于其他配置引用；`tool_mode`（`auto`/`native`/`prompt`，缺省 `auto`）控制该模型的工具调用协议。
 - `llm_extract`：**信息补全（元数据抽取）专用模型**，字段 `{from, protocol, url, key, model}`。**留空的字段从 `from` 指定的模型池条目继承**（`from` 为空或未命中则取第一项）；`model` 也可留空继承。
   同一段还存放与模型无关的**抽取策略**：`prompt`（自定义提示词模板，空 = 内置默认，支持 `{content}` / `{metadata}` 占位符）、`max_input_chars`（送入模型的正文最大字符数，默认 6000）、`max_tokens`（默认 2048）、`overwrite`（默认 `true`；`false` = 只补空字段）。
 - `vector_dbs[].embedding`：**Embedding 配置**，字段 `{protocol, url, key, model}`，每个向量库各自一份，**与 LLM 模型池完全独立**。字段缺失时使用自身默认值（`protocol` = `ollama`、`url`/`key` 为空、`model` = `nomic-embed-text`），不从模型池继承。
@@ -466,11 +466,17 @@ PDF 相关能力（元数据/Info 字典/正文抽取、PDF 信息报告、**PDF
   （与 `DocsView` 的标题扫描共用同一份实现，文档站传 `maxLevel = 4` 与它只渲染 h1–h4 对齐），
   编辑态用草稿实时算；跳转在阅读态是「只滚 `.nv-preview`」（**不要用 `scrollIntoView`**：它会连带滚动整个页面，顶栏被盖住），
   编辑态走 `AceEditor.revealLines()`；`onPreviewScroll` 做滚动高亮（阈值 +20px，顶部尚未到第一个标题时算第 0 条）。
-- **`OKB #id` 自动成链**（只在阅读态渲染时做，**不写回笔记**）：`frontend/src/utils/okbRef.ts::linkifyOkbRefs()`
-  把普通文本 `OKB #123` 转成 `[OKB #123](/assist/detail/123)`，`NotesView` 用 `computed` 算出行 `previewContent` 再交给
-  `MarkdownViewer`；预览容器上的 `onPreviewClick` 把站内 `/assist/*` 链接拦成 `router.push`（不整页刷新）。
-  转换会跳过围栏代码块、行内代码、已有链接/图片、`<…>` 标签与「前后非边界」的情况，只认大写 `OKB`；
-  **要改语法/规则就改 `okbRef.ts`**（纯函数、无 Vue 依赖），不要另写一份正则。
+- **`OKB#id` 自动成链**（只在阅读态渲染时做，**不写回笔记**）：`frontend/src/utils/okbRef.ts::linkifyOkbRefs()`
+  把普通文本 `OKB#123` / `OKB #123` 转成 `[OKB#123](https://<当前站点>/assist/detail/123)`
+  （**绝对 URL**：`okbRefHref()` 拼 `window.location.origin`，域名随部署走，拷到别处也能点开），
+  `NotesView` 用 `computed` 算出行 `previewContent` 再交给 `MarkdownViewer`；预览容器上的 `onPreviewClick`
+  把**同源且以 `/assist/` 开头**的链接（相对/绝对都算）拦成 `router.push`（不整页刷新）。
+  - 语法：`OKB` + **最多一个空格** + `#` + 数字（正则 `OKB ?#(\d+)`，`#` 与数字之间不能有空格）；
+    链接文字保留原文空格。两个空格、`OKB # 123` 都不转（有回归用例的约定，改 `okbRef.ts` 时注意）。
+  - **开关**：笔记页顶部「OKB#id 链接」chip（`linkifyEnabled`，`localStorage.okb_notes_okb_links`，默认开启）；
+    关闭时 `previewContent` 直接用原文。
+  - 转换会跳过围栏代码块、行内代码、已有链接/图片、`<…>` 标签与「前后非边界」的情况，只认大写 `OKB`；
+    **要改语法/规则就改 `okbRef.ts`**（纯函数、无 Vue 依赖），不要另写一份正则。
 - 用户文档：`frontend/public/docs/notes.md`（**讲用户怎么用**，设计/取舍留在本节）。
 
 ### PDF 元数据启发式抽取（`services/pdf_meta.rs`）
@@ -734,7 +740,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
     活跃任务类型为 `extract-heuristic`（前端文案「启发式抽取元数据中」）。单篇通常 < 5 ms，适合批量回填。
 - **日志**：`info!` 依次输出“原元数据 → 模型输出 → 字段变化清单（`字段: 旧 → 新`）→ 更新后元数据”，失败/放弃路径用 `warn!`。
 
-### 问答（Chat，工具页「问答」tab：`/assist/tools?tab=chat`）
+### 问答（Chat，工具页「问答」tab：`/assist/tool/chat`）
 
 基于 `llm.models` 模型池的**对话 + MCP 工具调用**（非 RAG：不自动向量检索，改由模型自己选工具查库）。
 
@@ -787,7 +793,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `trusted_subnets` | 受信任子网白名单（CIDR 数组） | `[]` |
 | `trusted_subnet_enabled` | 是否启用受信任子网免鉴权（**默认关闭**，需显式打开） | `false` |
 | `trusted_subnet_role` | 命中受信任子网时授予的角色 | `admin` |
-| `public_detail_enabled` | 是否允许**访客（未登录）**读取单篇文献的公开信息（放行 `GET /assist/api/documents/public/:id`，数据面只含书目 + 摘要）与 `GET /assist/api/documents/public/by-doi/*doi`（只回 `id`，供 `/assist/doi/{doi}` 短链换页） | `false` |
+| `public_detail_enabled` | 是否允许**访客（未登录）**读取单篇文献的公开信息（放行 `GET /assist/api/documents/public/:id`，数据面只含书目 + 摘要）与 `GET /assist/api/documents/public/by-doi/*doi`（只回 `id`，供 `/assist/tool/doi/{doi}` 短链换页） | `false` |
 | `max_concurrent_tasks` | 全局 extract/index 最大并发数 | `3` |
 | `database_url` | SQLite 连接串 | `sqlite:///data/okb_assist.db` |
 | `markdown_path` | Markdown 文件路径模板 | `data/markdowns/{id}.md` |
@@ -875,7 +881,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
    - `GET /assist/api/documents/:id/crossref` —— 读取 `crossref_path` 模板对应的已保存**网络元数据记录**，返回 `{exists, path, source, raw, parsed, modified_at}`。`raw` 对 Crossref 是 API 完整应答，对 arXiv 是 `{"source":"arxiv","arxiv_id":…,"message":<按 Crossref 形状拼的>}`（`message` 同形，所以 `parsed`/引用条目/详情页展示全不用区分数据源，`source` 只用于文案）。
    - `GET /assist/api/documents/:id/citation?format=bibtex|gbt7714&source=auto|crossref|document` —— 生成引用条目，返回 `{format, source, key, content}`（`source` 可能是 `arxiv`）。默认 `source=auto`：有网络记录（arXiv / Crossref）就用它，否则退化为数据库元数据（`source=document`，卷期页会缺失）；`source=crossref` 且无记录时返回 404。引用键为「第一作者姓 + 年份 + 标题首个实词」。
    - **访客公开详情**（`GET /assist/api/documents/public/:id`）：仅当 `system.json` 的 `public_detail_enabled = true` 时由 `token_middleware` 放行（匿名主体注入 `ViewOnly`）；返回 `PublicDocumentOut`（`documents.rs`）—— 只有书目元数据 + 摘要（含 `i18n` 翻译），**不含**文件名/哈希/文件大小/PDF 健康/索引库/运行时任务/时间戳，也不做实时 stat。前端 `DetailView.vue` 用 `isGuest = !tokenStore.isAuthenticated` 区分：访客不渲染操作按钮与三个折叠区（改为「登录后可查看」占位卡），顶部给登录横幅；访问其它路由仍会被守卫跳登录页。
-   - **DOI 短链**（`/assist/doi/{doi}` → 详情页）：前端 `DoiResolveView.vue`（路由 `/assist/doi/:doi(.*)?`，`allowGuest`）拿整段余量当 DOI，调 `GET /assist/api/documents/public/by-doi/*doi` 换成 `id`，再 `router.replace` 到 `/assist/detail/:id`。该端点只回 `{found, id}`（不碰 `doc_to_out()`），因挂在 `public/` 前缀下，访客能否解析同样取决于 `public_detail_enabled`；未开启时 401 → 全局拦截器跳登录页并带 `redirect=/assist/doi/...`，登录后回跳继续解析。**DOI 必然带 `/`，所以两侧都不能用单段参数**：后端用通配符 `*doi`（`Path<String>` 会解码 `%2F`），前端用 `:doi(.*)?`（vue-router 会解码 `%2F`）；前端发送时整段 `encodeURIComponent`。
+   - **DOI 短链 + DOI 查询页**（`/assist/tool/doi/{doi}` 与工具页 `/assist/tool/doi`；旧 `/assist/doi/…` 重定向到新地址）：查询面板抽成 `components/DoiQueryPanel.vue`（**工具页「DOI 查询」tab 与短链页是同一份组件**），`DoiResolveView.vue`（路由 `/assist/tool/doi/:doi(.+)`，`allowGuest`）只是壳：带 DOI 时把整段余量交给 `initialDoi` 自动查库，调 `GET /assist/api/documents/public/by-doi/*doi` 换成 `id`，再 `router.replace` 到 `/assist/detail/:id`。**没带 DOI（工具页 tab `/assist/tool/doi`）时就是查询表单**：输入框（预净 `https://doi.org/…` / `doi:` 前缀，空输入行内报错，回车等同提交）+ 三个按钮 ——「查询库内文献」（命中 replace 到详情页，没命中在下方给结果 + doi.org / 按 DOI 检索入口）、「跳转到 doi.org」（`<a target=_blank>`，实际是 `https://doi.org/<encodeURI(doi)>`，输入为空时无 `href` 并拦掉 click）、「返回文献列表」；表单查库**不改 URL**（短链地址仍直进直解析）。该端点只回 `{found, id}`（不碰 `doc_to_out()`），因挂在 `public/` 前缀下，访客能否解析同样取决于 `public_detail_enabled`；未开启时 401 → 全局拦截器跳登录页并带 `redirect=/assist/tool/doi/...`，登录后回跳继续解析。**DOI 必然带 `/`，所以两侧都不能用单段参数**：后端用通配符 `*doi`（`Path<String>` 会解码 `%2F`），前端用 `:doi(.+)`（必须非空，`/assist/tool/doi` 留给工具页 tab；vue-router 会解码 `%2F`）；前端发送时整段 `encodeURIComponent`。
    - **DOI 比对统一归一化**：`doi_key()`（`normalize_doi` 去 `https://doi.org/` 等前缀与尾部标点 + 转小写）用于 `GET /documents/by-doi/:doi`（先精确匹配，未命中再 `LIKE` 粗筛 + `doi_key` 校验，兼容历史数据里带前缀/大小写不一致的值）、`GET /documents/public/by-doi/*doi`（DOI 短链换页，同一套匹配）与 `POST /documents/diff-dois`；写入口也归一化 —— `PUT /documents/:id`（`update_document`）与 `pipeline` 的 `MetaRecord::apply`。新增 DOI 写/比对照旧走这几个入口，别再直接字符串相等比较。
    - **元数据编辑语义**（`PUT /documents/:id`，`update_document`）：请求体的 12 个元数据字段（11 个基础字段 + `i18n`）遵循「**键缺省 = 不修改**、**空串 / 纯空白 = 清空为 `NULL`**、其他值 = 去首尾空白后写入」；`i18n` 为对象整体替换、`null` 清空（保存时统一规整：英文文献清 en 镜像、与基础列相同的翻译值丢弃）；`year` 接受数字 / 数字字符串 / `null` / `""`（后两者清空；`<input type="number">` 清空后的 `""` 不再引发 422）；摘要键 `abstract` 与 `abstract_text` **都接受**（`DocumentOut` 下发的是 `abstract`，历史上前端只发 `abstract` 而结构体只认 `abstract_text`，导致摘要永远存不进去）；`doc_type` 与抽取路径共用 `services::doc_type::normalize`（`pipeline::normalize_doc_type` 是它的薄封装）；客户端填了同义词（`article` / `book_section` …）时会打一条 `info` 日志说明归一到哪个标准值；**响应回传更新后的完整 `DocumentOut`**（不要再回 `{status:"ok"}`，前端会把它当文档赋回去）。前端 `DocManageView.vue` 的表单覆盖全部字段（基础信息 + `i18n.en`）并只提交这些字段的白名单（不再回传整份 `DocumentOut`），`DetailView.vue` 展示 `source` / `category` / `language`。
    - **列表列的存储格式**：`authors` / `keywords` 两列以及 `i18n.<lang>.authors` / `i18n.<lang>.keywords` 统一存 **`; ` 分隔纯文本**（写入一律走 `services::i18n::list_to_db`，空数组 → 空串；**不要再写 JSON 数组字符串**）。历史数据里的 `["A","B"]` 由 `database.rs::migrate_list_columns` 在启动时一次性转换（幂等，解析失败的行原样保留）。读取侧一律用 `services::i18n::parse_str_list`（先试 JSON、再按 `; , 、 ，` 拆），**不要再 `serde_json::from_str` 猜格式**——它遇到纯文本会直接落到 `[]`（向量库 payload 的 `authors`/`keywords` 就是这么丢的）。向量库 payload 仍下发字符串数组（`parse_str_list` 产出，`vector_db.rs` 按数组写入）。
@@ -1037,6 +1043,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `McpSkillPanel.vue` | MCP Skill 面板 |
 | `config/` | 配置子组件：`BaseUrlSection.vue`、`PdfEngineSection.vue`、`MineruConfigSection.vue`、`LlmConfigSection.vue`、`LlmExtractConfigSection.vue`、`VectorDbConfigSection.vue`、`JournalAliasConfigSection.vue`（期刊别名增删改 + 行内校验） |
 | `BibtexImportPanel.vue` | 上传页的「从 BibTeX 批量新建条目」面板（选 `.bib` → 预览可新建/已存在 → 只为缺失条目建记录，逐条结果可跳转已有/新建文档）；`api/documents.ts::importBibtex(content, dryRun)` |
+| `DoiQueryPanel.vue` | DOI 查询面板（输入框 + 「查询库内文献」/「跳转到 doi.org」/「返回文献列表」）；**工具页「DOI 查询」tab（`/assist/tool/doi`）与短链页 `/assist/tool/doi/:doi(.+)` 共用**，传 `initial-doi` 时挂载即自动查库 |
 
 ### 路由与视图（`src/router/index.ts` + `src/views/`）
 
@@ -1052,7 +1059,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `/assist/notes/:id(\d+)?` | `NotesView.vue` | 笔记：Markdown 阅读（默认）→ 点「编辑」才进 AceEditor 分屏编辑，三档编辑权限（不可编辑 / 仅创建者 / 所有人），管理员可改可删。左侧栏可整体收起，页签切「列表 / 大纲」（大纲点击跳转 + 滚动高亮）。**地址栏带当前笔记 id**（`/assist/notes/12`，列表态 `/assist/notes`）：点开笔记用 `push`（后退回上一篇），保存/删除等状态变化用 `replace`；直接打开带 id 的地址、前进/后退都按 URL 载入，脏草稿时先确认 | 全部 |
 | `/assist` | `HomeView.vue` | 文献列表（桌面表格/移动卡片 + 列管理 + 高级搜索） | 全部 |
 | `/assist/detail/:id` | `DetailView.vue` | 文档详情（元信息 + PDF 元信息 / Crossref 记录 / 引用条目三个懒加载折叠区）。**访客可读**（路由 `meta.allowGuest`）：只显示书目信息 + 摘要，隐藏操作按钮/PDF 元信息等并给登录提示 | 全部（含访客） |
-| `/assist/doi/:doi(.*)?` | `DoiResolveView.vue` | **DOI 短链跳转**：按 DOI 查出 `id` 后 `replace` 到详情页；解析不到/DOI 为空时给出提示 + doi.org / 检索入口。DOI 带 `/`，故用 `(.*)?` 收整段余量（也兼容 `%2F`） | 全部（含访客） |
+| `/assist/tool/doi/:doi(.+)` | `DoiResolveView.vue` | **DOI 短链**：按 DOI 查出 `id` 后 `replace` 到详情页（`DoiQueryPanel` 传 `initial-doi`）；`(.+)` 非空，所以 `/assist/tool/doi` 落在工具页的 DOI tab。DOI 带 `/`，用 `(.+)` 收整段余量（也兼容 `%2F`） | 全部（含访客） |
 | `/assist/markdown/:id` | `MarkdownView.vue` | Markdown 阅读（浮动设置按钮收纳全部工具；行号默认开、移动端默认关；设置面板的「源码编辑」跳到编辑器并从当前阅读行开始载入；「返回」回文档详情页） | 全部 |
 | `/assist/markdown/:id/edit` | `MarkdownEditView.vue` | Markdown 编辑（AceEditor）；支持 `?line=a-b` 只载入指定行范围（阅读页「源码编辑」即跳到这里），可选 `?focus=a-b` 加载后选中并滚动到这段（公式渲染失败点「编辑」用，公式可能跨多行）；「← / 退出」回文档详情页（不返回阅读页） | admin |
 | `/assist/upload` | `UploadView.vue` | 上传 PDF；命中重复时按情况提示（DOI 相同且已有条目缺 PDF → 服务端自动补入并显示「已补入已有条目」；已有 PDF → 队列项上出现「覆盖已有 PDF / 保留原 PDF」；同哈希 → 「强制上传（新建一条）」） | admin / view-upload |
@@ -1060,10 +1067,12 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `/assist/admin` | `AdminView.vue` | 监控面板（统计 + PDF 健康概览 + 维护操作 + 流水线监控） | admin |
 | `/assist/duplicates` | `DuplicatesView.vue` | 去重（两种检测依据：标题相似 / DOI 重复。**打开页面自动 `GET` 服务端上次的比较记录**（不重新比较），状态条显示检测时间 / 参与比较篇数 / 「库已变化」提示；「开始比较 · 重新比较」按钮 `POST` 一次整库比较并覆盖写记录。组头徽标给出 `相似 xx%`、`同 DOI` / `DOI 冲突`、`中英标题`、`标题相似 xx%` / `标题不符`；默认全部勾选（全部保留），取消勾选即标记为将被合并删除，「每组只留第一篇」+「一键去重」做批量处理，合并后自动重新比较） | admin |
 | `/assist/point` | `PointView.vue` | 向量库管理 | admin |
-| `/assist/tools` | `ToolsView.vue` | 工具面板（全文搜索、语义搜索、问答、公式编辑、MCP 配置；支持 `?tab=` 直达，切 tab 同步地址栏） | 全部 |
+| `/assist/tool/:tool` | `ToolsView.vue` | 工具面板，**每个工具一个路径**：`/assist/tool/{grep,semantic,doi,chat,formula,mcp}`（全文搜索 / 语义搜索 / **DOI 查询** / 问答 / 公式编辑 / MCP 配置），切 tab 用 `router.replace` 同步路径；`/assist/tool` → `/assist/tool/grep`，未知 tool 也回 grep（`beforeEach` 守卫）。导航「工具」指向 `/assist/tool/grep`，`AppNav`/`MobileMenu` 用 `isToolActive()` 按 `/assist/tool` 前缀补 `router-link-active`（参数不同 router-link 自己不算 active） | 全部 |
 | `/assist/docs/:slug?` | `DocsView.vue` | **用户文档阅读页**（见下方「用户文档页」）：左侧目录 + 正文 + 右侧本页目录，内容来自 `frontend/public/docs/*.md` | 全部 |
-| `/assist/mcp-setup` | —（重定向） | 旧路径，重定向到 `/assist/tools?tab=mcp` | 全部 |
-| `/assist/chat` | —（重定向） | 旧路径，重定向到 `/assist/tools?tab=chat`（问答已并入工具页） | 全部 |
+| `/assist/doi/:doi(.*)?` | —（重定向） | 旧 DOI 短链 → `/assist/tool/doi/<doi>`；不带 DOI 的 `/assist/doi/` → `/assist/tool/doi` | 全部（含访客） |
+| `/assist/tools` | —（重定向） | 旧工具页地址 → `/assist/tool/<tool>`（`?tab=<tool>` 映射到对应工具，无/非法则 `grep`，并清空 query） | 全部 |
+| `/assist/mcp-setup` | —（重定向） | 旧路径，重定向到 `/assist/tool/mcp` | 全部 |
+| `/assist/chat` | —（重定向） | 旧路径，重定向到 `/assist/tool/chat`（问答已并入工具页） | 全部 |
 | `/assist/logs` | `LogViewer.vue` | 日志查看 | admin |
 
 ### 用户文档页（`views/DocsView.vue` + `docs/userDocs.ts`）

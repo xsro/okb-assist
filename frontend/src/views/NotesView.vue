@@ -25,6 +25,18 @@
         <button class="nv-chip" :class="{ active: onlyMine }" @click="onlyMine = !onlyMine">
           只看我的
         </button>
+        <button
+          class="nv-chip"
+          :class="{ active: linkifyEnabled }"
+          :title="
+            linkifyEnabled
+              ? '已开启：正文里的 OKB#123 / OKB #123 会渲染成文献链接（点一下关闭）'
+              : '已关闭：OKB#123 按普通文字显示（点一下开启）'
+          "
+          @click="linkifyEnabled = !linkifyEnabled"
+        >
+          OKB#id 链接
+        </button>
         <button class="btn btn-sm" :disabled="listLoading" title="刷新列表" @click="reloadList()">
           ↻
         </button>
@@ -305,6 +317,7 @@ const aceRef = ref<InstanceType<typeof AceEditor> | null>(null)
 
 const SIDEBAR_KEY = 'okb_notes_sidebar_open'
 const SIDE_MODE_KEY = 'okb_notes_side_mode'
+const LINKIFY_KEY = 'okb_notes_okb_links'
 
 function readBool(key: string, fallback: boolean): boolean {
   try {
@@ -327,6 +340,8 @@ function readSideMode(): 'list' | 'outline' {
 const sidebarOpen = ref(readBool(SIDEBAR_KEY, true))
 /** 侧栏内容：笔记列表 / 当前笔记大纲 */
 const sideMode = ref<'list' | 'outline'>(readSideMode())
+/** 阅读态是否把 `OKB#123` 自动渲染成文献链接（可随时关闭，记住选择） */
+const linkifyEnabled = ref(readBool(LINKIFY_KEY, true))
 /** 大纲里当前所在的小节（滚动时高亮） */
 const activeHeading = ref(-1)
 
@@ -340,6 +355,13 @@ watch(sidebarOpen, (v) => {
 watch(sideMode, (v) => {
   try {
     localStorage.setItem(SIDE_MODE_KEY, v)
+  } catch {
+    /* 同上 */
+  }
+})
+watch(linkifyEnabled, (v) => {
+  try {
+    localStorage.setItem(LINKIFY_KEY, v ? '1' : '0')
   } catch {
     /* 同上 */
   }
@@ -427,20 +449,29 @@ function snapshot(): string {
 
 const dirty = computed(() => editing.value && snapshot() !== baseline.value)
 
-/** 阅读态正文：把 `OKB #123` 普通文本自动转成文献详情页链接（不写回笔记） */
-const previewContent = computed(() => linkifyOkbRefs(selected.value?.content || ''))
+/** 阅读态正文：开启时把 `OKB#123` / `OKB #123` 普通文本转成文献链接（不写回笔记） */
+const previewContent = computed(() =>
+  linkifyEnabled.value ? linkifyOkbRefs(selected.value?.content || '') : selected.value?.content || ''
+)
 
 /**
- * 阅读态的链接点击：站内 `/assist/*` 链接走 SPA 路由（默认 <a> 会整页刷新，
- * 白白重载一次应用）；外链 / 新窗口链接保持浏览器默认行为。
+ * 阅读态的链接点击：同源的 `/assist/*` 链接（相对或绝对都算）走 SPA 路由
+ * （默认 <a> 会整页刷新，白白重载一次应用）；外链 / 新窗口链接保持浏览器默认行为。
  */
 function onPreviewClick(event: MouseEvent) {
   const anchor = (event.target as HTMLElement | null)?.closest('a')
-  if (!anchor) return
-  const href = anchor.getAttribute('href') || ''
-  if (!href.startsWith('/assist/') || anchor.target === '_blank') return
+  if (!anchor || anchor.target === '_blank') return
+  const raw = anchor.getAttribute('href') || ''
+  if (!raw) return
+  let url: URL
+  try {
+    url = new URL(raw, window.location.origin)
+  } catch {
+    return
+  }
+  if (url.origin !== window.location.origin || !url.pathname.startsWith('/assist/')) return
   event.preventDefault()
-  void router.push(href)
+  void router.push(`${url.pathname}${url.search}${url.hash}`)
 }
 
 /** 换一篇笔记时大纲高亮重新算 */

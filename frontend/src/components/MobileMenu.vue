@@ -12,6 +12,7 @@
           :to="item.path"
           class="mobile-menu-item"
           active-class="router-link-active"
+          :class="{ 'router-link-active': isToolActive(item.path) }"
           @click="closeMenu"
         >
           {{ item.label }}
@@ -39,11 +40,17 @@
 
 <script setup lang="ts">
 import { inject, computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { useTokenStore } from '@/stores/token'
 
 const tokenStore = useTokenStore()
 const router = useRouter()
+const route = useRoute()
+
+/** 工具页每个 tab 是 `/assist/tool/<tool>`：按前缀把「工具」标为 active */
+function isToolActive(path: string): boolean {
+  return path === '/assist/tool/grep' && route.path.startsWith('/assist/tool')
+}
 
 const closeMenu = inject('closeMobileMenu') as (() => void) | undefined
 
@@ -61,7 +68,7 @@ const allNavItems = [
   { path: '/assist/upload', label: '上传' },
   { path: '/assist/drive', label: '网盘' },
   { path: '/assist/notes', label: '笔记' },
-  { path: '/assist/tools', label: '工具' },
+  { path: '/assist/tool/grep', label: '工具' },
   { path: '/assist/docs', label: '文档' },
   { path: '/assist/admin', label: '监控' },
   { path: '/assist/config', label: '配置' },

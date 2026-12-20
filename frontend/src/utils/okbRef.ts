@@ -1,21 +1,28 @@
 /**
- * 笔记里的「文献引用简写」：`OKB #123` → `[OKB #123](/assist/detail/123)`
+ * 笔记里的「文献引用简写」：`OKB#123` / `OKB #123` → `[OKB#123](https://<当前站点>/assist/detail/123)`
  *
- * 只在**渲染前**对 Markdown 源码做一次转换（不写回笔记正文），转换时跳过：
+ * 只在**渲染前**对 Markdown 源码做一次转换（不写回笔记正文），且只在笔记页的「OKB#id 链接」
+ * 开关打开时生效。转换时跳过：
  * - 围栏代码块（``` / ~~~，逐行跟踪开关状态）
  * - 行内代码（`…`，等长反引号配对）
  * - 已有的 Markdown 链接 / 图片（`[文字](地址)`、`![alt](src)`、`[文字][ref]`）
  * - 自动链接与 HTML 标签（`<https://…>`、`<a …>`）
  *
- * 只认大写 `OKB`（小写 `okb` 是普通单词，避免误伤），`OKB # 12` 这类中间带空格
- * 的写法也可以（`OKB[ \t]*#[ \t]*\d+`）。前后必须是边界，`xOKB #1` / `OKB #1a` 不动。
+ * 语法：`OKB` + **最多一个空格** + `#` + 数字（`#` 与数字之间不能有空格）。
+ * 链接文字保持原文（有空格就带空格）。只认大写 `OKB`（小写 `okb` 是普通单词，避免误伤）；
+ * 前后必须是边界，`xOKB#1` / `OKB#1a` 不动。
  */
 
-const REF_RE = /OKB[ \t]*#[ \t]*(\d+)/y
+const REF_RE = /OKB ?#(\d+)/y
 
-/** 文献详情页地址（站内路由，NotesView 会拦成 SPA 跳转） */
+/**
+ * 文献详情页地址：**绝对 URL**（带当前站点 origin）—— 笔记内容复制到别处、
+ * 或在 markdown 里导出时，链接仍然能点开；本地开发就是 `http://127.0.0.1:5001/...`。
+ * 站内点击由 `NotesView` 拦成 SPA 跳转（同源且以 `/assist/` 开头）。
+ */
 export function okbRefHref(id: string): string {
-  return `/assist/detail/${id}`
+  const origin = typeof window === 'undefined' ? '' : window.location.origin
+  return `${origin}/assist/detail/${id}`
 }
 
 /** 把正文里的 `OKB #123` 普通文本转成 Markdown 链接 */
