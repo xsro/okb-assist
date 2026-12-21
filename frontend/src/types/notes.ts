@@ -34,6 +34,12 @@ export interface NoteMeta {
   mine: boolean
   can_edit: boolean
   can_delete: boolean
+  can_change_permission: boolean
+  can_change_visibility: boolean
+  visibility: 'shared' | 'private'
+  revision: number
+  tags: string[]
+  favorite: boolean
 }
 
 /** 详情（含正文） */
@@ -47,6 +53,8 @@ export interface NotesListResponse {
   limit: number
   offset: number
   notes: NoteMeta[]
+  personal: boolean
+  tags: string[]
   permissions: NotePermissionOption[]
 }
 
@@ -55,6 +63,9 @@ export interface NotePayload {
   title?: string
   content?: string
   permission?: NotePermission
+  visibility?: NoteMeta['visibility']
+  tags?: string[]
+  base_revision?: number
   /** 乐观并发：上次读取到的 updated_at，不一致时服务端返回 409 */
   base_updated_at?: string
 }

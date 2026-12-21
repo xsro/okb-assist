@@ -218,6 +218,7 @@
 
     <!-- PDF 元信息 / Crossref / 引用条目（懒加载折叠区，仅登录可见） -->
     <div class="section extras-section" v-if="!isGuest && doc">
+      <DocumentMentions :key="doc.id" :doc-id="doc.id" />
       <DocumentPdfInfoPanel :doc-id="doc.id" />
       <DocumentCrossrefPanel :doc-id="doc.id" />
       <DocumentCitationPanel :doc-id="doc.id" />
@@ -264,6 +265,7 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import { deriveDocStatus } from '@/utils/docStatus'
 import { docTypeLabelWithValue } from '@/utils/docType'
 import { langLabel } from '@/utils/lang'
+import DocumentMentions from '@/components/detail/DocumentMentions.vue'
 import DocumentPdfInfoPanel from '@/components/detail/DocumentPdfInfoPanel.vue'
 import InlinePdfViewer from '@/components/InlinePdfViewer.vue'
 import DocumentCrossrefPanel from '@/components/detail/DocumentCrossrefPanel.vue'
@@ -403,7 +405,11 @@ async function openPdf() {
 }
 
 /** 加载文档详情（访客走公开端点，只拿书目信息 + 摘要） */
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
+  doc.value = null
+  publicDoc.value = null
   const id = parseInt(route.params.id as string)
   if (!Number.isFinite(id)) {
     notFound.value = true
@@ -414,11 +420,11 @@ async function load() {
   // 访客：不要求登录，走后端公开端点。
   // 若未开启 `public_detail_enabled`，该端点返回 401，axios 拦截器会统一跳登录页。
   if (isGuest.value) {
-    doc.value = null
     try {
-      publicDoc.value = await getPublicDocument(id)
+      const result = await getPublicDocument(id)
+      if (seq === loadSeq) publicDoc.value = result
     } catch (e) {
-      publicDoc.value = null
+      if (seq !== loadSeq) return
       const status = (e as { response?: { status?: number } }).response?.status
       if (status === 404) notFound.value = true
       // 401 已由全局拦截器处理（跳登录页）
@@ -429,10 +435,10 @@ async function load() {
   if (!requireToken()) return
 
   try {
-    doc.value = await getDocument(id)
-    publicDoc.value = null
+    const result = await getDocument(id)
+    if (seq === loadSeq) doc.value = result
   } catch {
-    showError('加载失败')
+    if (seq === loadSeq) showError('加载失败')
   }
 }
 

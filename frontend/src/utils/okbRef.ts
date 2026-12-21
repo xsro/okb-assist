@@ -26,7 +26,7 @@ export function okbRefHref(id: string): string {
 }
 
 /** 把正文里的 `OKB #123` 普通文本转成 Markdown 链接 */
-export function linkifyOkbRefs(source: string): string {
+export function linkifyOkbRefs(source: string, ids?: Set<string>): string {
   if (!source || !source.includes('OKB')) return source
   const lines = source.split('\n')
   const out: string[] = []
@@ -52,13 +52,13 @@ export function linkifyOkbRefs(source: string): string {
       out.push(line)
       continue
     }
-    out.push(linkifyLine(line))
+    out.push(linkifyLine(line, ids))
   }
   return out.join('\n')
 }
 
 /** 在一行内做转换（代码块已由调用方剔除） */
-function linkifyLine(text: string): string {
+function linkifyLine(text: string, ids?: Set<string>): string {
   if (!text.includes('OKB')) return text
   const n = text.length
   let out = ''
@@ -119,6 +119,7 @@ function linkifyLine(text: string): string {
         const end = m.index + m[0].length
         const next = text[end]
         if (next === undefined || !/[A-Za-z0-9_]/.test(next)) {
+          ids?.add(m[1])
           out += `[${m[0]}](${okbRefHref(m[1])})`
           i = end
           continue

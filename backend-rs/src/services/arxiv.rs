@@ -173,10 +173,7 @@ pub fn doi_of(id: &str) -> Option<String> {
 pub fn id_from_doi(doi: &str) -> Option<String> {
     let normalized = normalize_doi(doi)?;
     let prefix_len = ARXIV_DOI_PREFIX.len();
-    if normalized.len() <= prefix_len {
-        return None;
-    }
-    if !normalized[..prefix_len].eq_ignore_ascii_case(ARXIV_DOI_PREFIX) {
+    if !normalized.get(..prefix_len)?.eq_ignore_ascii_case(ARXIV_DOI_PREFIX) {
         return None;
     }
     normalize_id(&normalized[prefix_len..])

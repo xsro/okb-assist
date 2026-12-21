@@ -89,9 +89,15 @@
           <button class="btn btn-outline" @click="enrichPdfMeta">PDF 元数据</button>
           <button
             class="btn btn-outline"
-            title="按 DOI 从网络抓取权威元数据：arXiv 的文献走 arXiv 接口，其余走 Crossref（后台任务）"
-            @click="enrichNetwork"
-          >从网络获取</button>
+            title="按 DOI 从 Crossref 补全元数据，无 DOI 时按题名查询（后台任务）"
+            @click="enrichNetwork('crossref')"
+          >从 Crossref 补全</button>
+          <button
+            v-if="doc.is_arxiv_doi"
+            class="btn btn-outline"
+            title="按已保存的 arXiv DOI 从 arXiv 补全元数据（后台任务）"
+            @click="enrichNetwork('arxiv')"
+          >从 arXiv 补全</button>
         </div>
       </div>
 
@@ -883,11 +889,11 @@ async function onReplaceAssetSelected(e: Event) {
   }
 }
 
-async function enrichNetwork() {
+async function enrichNetwork(source: 'crossref' | 'arxiv') {
   const id = parseInt(route.params.id as string)
   try {
-    await fetchNetworkMeta(id)
-    showSuccess('网络元数据获取任务已提交')
+    await fetchNetworkMeta(id, source)
+    showSuccess((source === 'arxiv' ? 'arXiv' : 'Crossref') + ' 补全任务已提交')
     setTimeout(load, 2000)
   } catch (err) {
     showError(getErrorMessage(err))

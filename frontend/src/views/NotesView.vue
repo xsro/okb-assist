@@ -1,10 +1,10 @@
 <template>
-  <div class="notes-view">
+  <div class="notes-view" :class="{ 'nv-reading': selected && !editing }">
     <!-- 顶部工具栏 -->
     <header class="nv-bar">
       <div class="nv-bar-title">
         <h2>笔记</h2>
-        <span class="nv-count">共 {{ total }} 篇</span>
+        <span v-if="selected" class="nv-count">#{{ selected.id }}</span>
       </div>
       <div class="nv-bar-actions">
         <button
@@ -13,18 +13,9 @@
           :title="panelVisible ? '收起左侧栏' : '展开左侧栏'"
           @click="toggleSidebar"
         >
-          {{ panelVisible ? '◀' : '▶' }} 侧栏
+          {{ panelVisible ? '收起列表' : '笔记列表' }}
         </button>
-        <input
-          v-model="keyword"
-          class="nv-search"
-          type="search"
-          placeholder="搜索标题或正文"
-          aria-label="搜索笔记"
-        />
-        <button class="nv-chip" :class="{ active: onlyMine }" @click="onlyMine = !onlyMine">
-          只看我的
-        </button>
+        <button class="nv-chip" :class="{active: rightVisible}" @click="toggleRight">大纲与关联</button>
         <button
           class="nv-chip"
           :class="{ active: linkifyEnabled }"
@@ -37,90 +28,17 @@
         >
           OKB#id 链接
         </button>
-        <button class="btn btn-sm" :disabled="listLoading" title="刷新列表" @click="reloadList()">
-          ↻
-        </button>
-        <button class="btn btn-sm" @click="startNew">＋ 新建笔记</button>
+        <button class="btn btn-sm" :disabled="saving" @click="startNew">＋ 新建笔记</button>
       </div>
     </header>
 
-    <div class="nv-body" :class="{ 'no-sidebar': !panelVisible }">
-      <!-- 左：笔记列表 / 当前笔记大纲（可整体收起） -->
-      <aside v-show="panelVisible" class="nv-list">
-        <div class="nv-side-head">
-          <div class="nv-side-tabs" role="tablist">
-            <button
-              class="nv-side-tab"
-              :class="{ active: sideMode === 'list' }"
-              role="tab"
-              :aria-selected="sideMode === 'list'"
-              @click="sideMode = 'list'"
-            >
-              列表
-            </button>
-            <button
-              class="nv-side-tab"
-              :class="{ active: sideMode === 'outline' }"
-              role="tab"
-              :aria-selected="sideMode === 'outline'"
-              @click="sideMode = 'outline'"
-            >
-              大纲
-            </button>
-          </div>
-          <span v-if="sideMode === 'outline' && outline.length" class="nv-side-count">
-            {{ outline.length }} 个标题
-          </span>
-        </div>
-
-        <div v-if="sideMode === 'list'" class="nv-side-scroll">
-          <div v-if="listLoading && !notes.length" class="nv-list-hint">加载中…</div>
-          <div v-else-if="!notes.length" class="nv-list-hint">
-            {{ keyword || onlyMine ? '没有匹配的笔记' : '还没有笔记，点「新建笔记」开始写' }}
-          </div>
-          <button
-            v-for="item in notes"
-            :key="item.id"
-            class="nv-item"
-            :class="{ active: selected && selected.id === item.id }"
-            @click="openNote(item.id)"
-          >
-            <div class="nv-item-title">{{ item.title || '无标题笔记' }}</div>
-            <div class="nv-item-excerpt">{{ item.excerpt || '（空笔记）' }}</div>
-            <div class="nv-item-meta">
-              <span class="nv-badge" :class="`perm-${item.permission}`">
-                {{ permissionLabel(item.permission) }}
-              </span>
-              <span class="nv-item-owner">{{ item.owner_name }}</span>
-              <span class="nv-item-time">{{ formatTime(item.updated_at) }}</span>
-            </div>
-          </button>
-        </div>
-
-        <div v-else class="nv-side-scroll">
-          <div v-if="!selected && !creating" class="nv-list-hint">
-            打开一篇笔记后，这里显示它的标题大纲
-          </div>
-          <div v-else-if="!outline.length" class="nv-list-hint">
-            这篇笔记还没有标题。用 <code>## 小标题</code> 的写法，阅读时就能在这里点击跳转。
-          </div>
-          <button
-            v-for="(h, i) in outline"
-            :key="`.${i}-${h.line}`"
-            class="nv-outline-item"
-            :class="[`lv-${h.level}`, { active: activeHeading === i }]"
-            :title="`${h.text}（第 ${h.line} 行）`"
-            @click="jumpToHeading(i)"
-          >
-            {{ h.text }}
-          </button>
-        </div>
-      </aside>
-
-      <!-- 右：阅读 / 编辑 -->
-      <section v-show="!isMobile || !listOpen" class="nv-main">
+    <div class="nv-body">
+      <NotesSidebar ref="sidebar" v-show="panelVisible" :current="selected?.id" :busy="saving"
+        @open="openNote" @options="setOptions" />
+      <section v-show="!isMobile || (!listOpen && !mobileRight)" class="nv-main">
         <!-- 空状态 -->
-        <div v-if="!selected && !creating" class="nv-empty">
+        <div v-if="loadingDetail" class="nv-empty">加载笔记中…</div>
+        <div v-else-if="!selected && !creating" class="nv-empty">
           <div class="nv-empty-icon">🗒️</div>
           <p class="nv-empty-title">选择左侧笔记，或新建一篇</p>
           <button class="btn" @click="startNew">＋ 新建笔记</button>
@@ -129,7 +47,8 @@
         <template v-else>
           <!-- 标题行 -->
           <div class="nv-head">
-            <button v-if="isMobile" class="btn btn-sm btn-outline" @click="listOpen = true">← 列表</button>
+            <button v-if="selected && personal" class="nv-chip" :disabled="saving || favoriting"
+              :aria-pressed="selected.favorite" @click="toggleFavorite">{{ selected.favorite ? '★ 已收藏' : '☆ 收藏' }}</button>
             <input
               v-if="editing"
               v-model="draft.title"
@@ -143,8 +62,9 @@
               <span v-if="dirty" class="nv-dirty">● 未保存</span>
 
               <select
-                v-if="editing && canChangePermission"
-                v-model="draft.permission"
+                v-if="creating || selected?.can_change_permission"
+                :value="draft.permission" :disabled="saving"
+                @change="changeSetting('permission', $event)"
                 class="nv-select"
                 title="编辑权限"
               >
@@ -171,7 +91,7 @@
               <button
                 v-else
                 class="btn btn-sm"
-                :disabled="!selected?.can_edit"
+                :disabled="saving || !selected?.can_edit"
                 :title="selected?.can_edit ? '编辑内容' : '该笔记的编辑权限不允许你修改'"
                 @click="startEdit"
               >
@@ -189,7 +109,16 @@
             </div>
           </div>
 
-          <!-- 元信息 -->
+          <div class="nv-head">
+            <select v-if="creating ? personal : selected?.can_change_visibility" class="nv-select" aria-label="谁能看到"
+              :value="draft.visibility" :disabled="saving" @change="changeSetting('visibility', $event)">
+              <option value="shared">共享 · 所有登录用户可见</option>
+              <option value="private">私有 · 仅自己可见</option>
+            </select>
+            <span v-else class="nv-badge">{{ draft.visibility === 'private' ? '私有' : '共享' }}</span>
+            <input v-if="editing" class="nv-title-input nv-tags" v-model="draft.tags" placeholder="标签，用逗号分隔" aria-label="标签" />
+            <button v-else v-for="t in selected?.tags" :key="t" class="nv-chip" @click="filterTag(t)">#{{ t }}</button>
+          </div>
           <div v-if="selected" class="nv-info">
             <span>创建者 {{ selected.owner_name }}</span>
             <span>{{ formatTime(selected.created_at) }}</span>
@@ -197,7 +126,7 @@
               最后由 {{ selected.updated_by }} 修改
             </span>
             <span>{{ editing ? draft.content.length : selected.content_chars }} 字</span>
-            <span class="nv-info-perm">{{ permissionDesc(draft.permission) }}</span>
+            <span class="nv-info-perm">{{ draft.visibility === 'private' ? '仅本人可见，编辑权限不会扩大可见范围' : permissionDesc(draft.permission) }}</span>
           </div>
 
           <!-- 并发冲突 -->
@@ -219,17 +148,50 @@
               theme="monokai"
               :font-size="14"
             />
-            <div v-else ref="previewRef" class="nv-preview" @click="onPreviewClick" @scroll.passive="onPreviewScroll">
+            <div v-else ref="previewRef" class="nv-preview" @click="onPreviewClick">
               <MarkdownViewer
                 v-if="selected?.content"
                 :content="previewContent"
-                trusted
+                :trusted="false"
               />
               <p v-else class="nv-list-hint">这篇笔记还没有内容。</p>
             </div>
           </div>
         </template>
       </section>
+      <aside v-show="rightVisible" class="nv-list nv-right" aria-label="大纲与关联">
+        <div class="nv-side-head"><strong>大纲 · {{ outline.length }}</strong><button class="nv-link" @click="toggleRight">收起</button></div>
+        <div class="nv-side-scroll">
+          <div v-if="!selected && !creating" class="nv-list-hint">
+            打开一篇笔记后，这里显示它的标题大纲
+          </div>
+          <div v-else-if="!outline.length" class="nv-list-hint">
+            这篇笔记还没有标题。用 <code>## 小标题</code> 的写法，阅读时就能在这里点击跳转。
+          </div>
+          <button
+            v-for="(h, i) in outline"
+            :key="`.${i}-${h.line}`"
+            class="nv-outline-item"
+            :class="[`lv-${h.level}`, { active: activeHeading === i }]"
+            :title="`${h.text}（第 ${h.line} 行）`"
+            @click="jumpToHeading(i)"
+          >
+            {{ h.text }}
+          </button>
+          <h4>引用文献 · {{ references.ids.length }}</h4>
+          <div class="nv-head">
+            <router-link v-for="id in references.ids" :key="id" :to="'/assist/detail/' + id">OKB#{{ id }}</router-link>
+          </div>
+          <small v-if="!references.ids.length">正文写 OKB#123 可关联文献。</small>
+          <template v-if="selected">
+            <h4>引用此笔记 · {{ backlinkTotal }}</h4>
+            <button class="nv-link" @click="copyLink">复制 Markdown 链接</button>
+            <small v-if="backlinkError">加载失败 <button class="nv-link" @click="loadBacklinks()">重试</button></small>
+            <button class="nv-outline-item" v-for="n in backlinks" :key="n.id" @click="openNote(n.id)">{{ n.title }}</button>
+            <button v-if="backlinks.length < backlinkTotal" class="nv-link" :disabled="linksBusy" @click="loadBacklinks(true)">加载更多</button>
+          </template>
+        </div>
+      </aside>
     </div>
 
     <ConfirmDialog ref="confirmDlg" />
@@ -237,41 +199,24 @@
 </template>
 
 <script setup lang="ts">
-/**
- * NotesView — Markdown 笔记（/assist/notes）
- *
- * - 所有登录用户都能看到全部笔记（列表 + 正文），编辑权限由每篇笔记自己的
- *   `permission` 决定（不可编辑 / 仅创建者可编辑 / 所有人可编辑）；
- *   管理员是超级权限，任何笔记都能改、能删、能改权限。
- * - **权限判定不在这里重算**：直接用后端下发的 `can_edit` / `can_delete` / `mine`，
- *   避免前后端两套规则漂移（后端 `routers/notes.rs` 是唯一真相）。
- * - **阅读优先**：打开笔记默认阅读态（`MarkdownViewer` + KaTeX），只有点「编辑」才进
- *   编辑态（`AceEditor` 分屏预览）；保存成功后自动回到阅读态。
- * - 新建笔记自然是编辑态（还没有内容可读）。
- * - 并发：保存时带 `base_updated_at`，服务端发现别人改过就回 409 —— 页面给出
- *   「重新载入 / 仍然覆盖」两条出路；本地的未保存内容不会被静默丢掉。
- * - 移动端（≤768px）列表与正文二选一显示，选完笔记自动切到正文。
- * - **URL 带笔记 id**：``/assist/notes/<id>``，列表态是 ``/assist/notes``。
- *   点列表 / 保存后都会 ``router.replace`` 同步地址（不堆历史），因此刷新、
- *   收藏、把地址发给别人都能直接打开同一篇笔记；浏览器前进/后退时按 URL 载入。
- */
+/** 左侧列表独立分页；路由决定当前笔记，右侧展示当前正文的关联信息。 */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import AceEditor from '@/components/AceEditor.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import MarkdownViewer from '@/components/MarkdownViewer.vue'
-import { createNote, deleteNote, getNote, listNotes, updateNote } from '@/api/notes'
+import NotesSidebar from '@/components/notes/NotesSidebar.vue'
+import { createNote, deleteNote, getNote, listNotes, setFavorite, updateNote } from '@/api/notes'
 import type { Note, NoteMeta, NotePayload, NotePermission, NotePermissionOption } from '@/types/notes'
 import { useToast } from '@/composables/useToast'
-import { useDebounceFn } from '@/composables/useDebounce'
+import { useDebounce } from '@/composables/useDebounce'
 import { useResponsive } from '@/composables/useResponsive'
-import { useTokenStore } from '@/stores/token'
+
 import { linkifyOkbRefs } from '@/utils/okbRef'
 import { extractMarkdownHeadings } from '@/utils/markdownOutline'
 
 const { showSuccess, showError } = useToast()
-const { isMobile } = useResponsive()
-const tokenStore = useTokenStore()
+const { isMobile, isTablet } = useResponsive()
 const route = useRoute()
 const router = useRouter()
 const confirmDlg = ref<InstanceType<typeof ConfirmDialog> | null>(null)
@@ -287,24 +232,25 @@ const FALLBACK_PERMISSIONS: NotePermissionOption[] = [
   { value: 'all', label: '所有人可编辑', desc: '所有登录用户都可以修改内容' }
 ]
 
-const notes = ref<NoteMeta[]>([])
+const sidebar = ref<InstanceType<typeof NotesSidebar>>()
+const personal = ref(false)
 const permissions = ref<NotePermissionOption[]>(FALLBACK_PERMISSIONS)
-const total = ref(0)
-const listLoading = ref(false)
-const keyword = ref('')
-const onlyMine = ref(false)
-/** 移动端：列表 / 正文切换（桌面端忽略） */
+function setOptions(options: NotePermissionOption[], account: boolean) {
+  permissions.value = options
+  personal.value = account
+}
 const listOpen = ref(true)
 
 /** 已保存的当前笔记（阅读态用它的正文） */
 const selected = ref<Note | null>(null)
-const draft = ref<{ title: string; content: string; permission: NotePermission }>({
-  title: '',
-  content: '',
-  permission: 'owner'
-})
-/** 初始快照（JSON 字符串），用于判断是否有未保存修改 */
-const baseline = ref('')
+function noteDraft(n?: Note | null) {
+  return { title: n?.title ?? '', content: n?.content ?? '', permission: n?.permission ?? 'owner' as NotePermission,
+    visibility: n?.visibility ?? 'shared' as Note['visibility'], tags: n?.tags.join(', ') ?? '' }
+}
+const draft = ref(noteDraft())
+const baseline = ref(noteDraft())
+const loadingDetail = ref(false)
+let detailSeq = 0
 const creating = ref(false)
 const editing = ref(false)
 const saving = ref(false)
@@ -313,10 +259,10 @@ const conflict = ref(false)
 const previewRef = ref<HTMLElement | null>(null)
 const aceRef = ref<InstanceType<typeof AceEditor> | null>(null)
 
-// ── 侧栏：可整体收起 + 「列表 / 大纲」两种内容 ──────────────
+// 左右侧栏分别记住展开状态，移动端在三个面板之间切换。
 
 const SIDEBAR_KEY = 'okb_notes_sidebar_open'
-const SIDE_MODE_KEY = 'okb_notes_side_mode'
+const RIGHT_KEY = 'okb_notes_right_open'
 const LINKIFY_KEY = 'okb_notes_okb_links'
 
 function readBool(key: string, fallback: boolean): boolean {
@@ -328,18 +274,27 @@ function readBool(key: string, fallback: boolean): boolean {
   }
 }
 
-function readSideMode(): 'list' | 'outline' {
-  try {
-    return localStorage.getItem(SIDE_MODE_KEY) === 'outline' ? 'outline' : 'list'
-  } catch {
-    return 'list'
+const sidebarOpen = ref(readBool(SIDEBAR_KEY, true))
+const rightOpen = ref(readBool(RIGHT_KEY, !isTablet.value))
+const mobileRight = ref(false)
+watch(isMobile, mobile => {
+  mobileRight.value = false
+  if (mobile) listOpen.value = !selected.value && !creating.value
+})
+const rightVisible = computed(() => isMobile.value ? mobileRight.value : rightOpen.value)
+function toggleRight() {
+  if (isMobile.value) {
+    mobileRight.value = !mobileRight.value
+    listOpen.value = false
+  } else {
+    rightOpen.value = !rightOpen.value
+    if (isTablet.value && rightOpen.value) sidebarOpen.value = false
   }
 }
-
-/** 桌面端侧栏展开 / 收起（记住上次选择） */
-const sidebarOpen = ref(readBool(SIDEBAR_KEY, true))
-/** 侧栏内容：笔记列表 / 当前笔记大纲 */
-const sideMode = ref<'list' | 'outline'>(readSideMode())
+function filterTag(t: string) {
+  sidebar.value?.filterTag(t)
+  if (!panelVisible.value) toggleSidebar()
+}
 /** 阅读态是否把 `OKB#123` 自动渲染成文献链接（可随时关闭，记住选择） */
 const linkifyEnabled = ref(readBool(LINKIFY_KEY, true))
 /** 大纲里当前所在的小节（滚动时高亮） */
@@ -352,9 +307,9 @@ watch(sidebarOpen, (v) => {
     /* 隐身模式等场景写不了 localStorage，忽略 */
   }
 })
-watch(sideMode, (v) => {
+watch(rightOpen, (v) => {
   try {
-    localStorage.setItem(SIDE_MODE_KEY, v)
+    localStorage.setItem(RIGHT_KEY, v ? '1' : '0')
   } catch {
     /* 同上 */
   }
@@ -371,13 +326,18 @@ watch(linkifyEnabled, (v) => {
 const panelVisible = computed(() => (isMobile.value ? listOpen.value : sidebarOpen.value))
 
 function toggleSidebar() {
-  if (isMobile.value) listOpen.value = !listOpen.value
-  else sidebarOpen.value = !sidebarOpen.value
+  if (isMobile.value) {
+    mobileRight.value = false
+    listOpen.value = !listOpen.value
+  } else {
+    sidebarOpen.value = !sidebarOpen.value
+    if (isTablet.value && sidebarOpen.value) rightOpen.value = false
+  }
 }
 
 /** 当前笔记的标题大纲（编辑时跟着草稿实时变，方便边写边校对结构） */
 const outline = computed(() =>
-  extractMarkdownHeadings(editing.value ? draft.value.content : selected.value?.content || '')
+  extractMarkdownHeadings(editing.value ? delayedContent.value : selected.value?.content || '')
 )
 
 function headingNodes(): HTMLElement[] {
@@ -386,39 +346,31 @@ function headingNodes(): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6'))
 }
 
-/** 按标题文字找 DOM 节点（源码扫描与 marked 的差异，如 setext 标题，用序号兜底） */
-function findHeadingNode(nodes: HTMLElement[], text: string): HTMLElement | null {
-  for (const el of nodes) {
-    const t = (el.textContent || '').replace(/\s+/g, ' ').trim()
-    if (t === text) return el
-  }
-  return null
-}
+
 
 /** 点大纲：阅读态滚动到该标题，编辑态滚动 AceEditor 到该行 */
 async function jumpToHeading(index: number) {
   const h = outline.value[index]
   if (!h) return
+  mobileRight.value = false
   if (isMobile.value) listOpen.value = false
+  await nextTick()
   if (editing.value) {
     aceRef.value?.revealLines(h.line - 1, h.line - 1)
     return
   }
-  await nextTick()
-  const root = previewRef.value
   const nodes = headingNodes()
-  if (!root || !nodes.length) return
-  const node = findHeadingNode(nodes, h.text) || nodes[Math.min(index, nodes.length - 1)]
-  // 只滚容器：`scrollIntoView` 会连带把整个页面一起滚，顶栏/工具栏可能被盖住
-  const delta = node.getBoundingClientRect().top - root.getBoundingClientRect().top
-  root.scrollTo({ top: Math.max(0, root.scrollTop + delta - 16), behavior: 'smooth' })
+  if (!nodes.length) return
+  const node = nodes.find(el => Number(el.dataset.headingLine) === h.line) ?? nodes[Math.min(index, nodes.length - 1)]
+  // 阅读态由浏览器滚动，留出吸顶导航的实际高度。
+  window.scrollTo({ top: window.scrollY + node.getBoundingClientRect().top - readingOffset(), behavior: 'smooth' })
   activeHeading.value = index
 }
 
 /** 阅读区滚动时高亮当前所在小节（rAF 节流，大纲未显示时不算） */
 let scrollRaf = 0
 function onPreviewScroll() {
-  if (sideMode.value !== 'outline' || !outline.value.length) return
+  if (!rightVisible.value || !outline.value.length) return
   if (scrollRaf) return
   scrollRaf = window.requestAnimationFrame(() => {
     scrollRaf = 0
@@ -426,11 +378,15 @@ function onPreviewScroll() {
   })
 }
 
+function readingOffset() {
+  return (document.querySelector('.app-header')?.getBoundingClientRect().height ?? 0) + 12
+}
+
 function updateActiveHeading() {
   const nodes = headingNodes()
   const root = previewRef.value
   if (!root || !nodes.length) return
-  const line = root.getBoundingClientRect().top + 20
+  const line = readingOffset() + 4
   let idx = -1
   nodes.forEach((el, i) => {
     if (el.getBoundingClientRect().top <= line) idx = i
@@ -439,20 +395,18 @@ function updateActiveHeading() {
   activeHeading.value = idx < 0 ? 0 : idx
 }
 
-function snapshot(): string {
-  return JSON.stringify({
-    title: draft.value.title,
-    content: draft.value.content,
-    permission: draft.value.permission
-  })
+function changed(a: typeof draft.value, b: typeof draft.value) {
+  return a.title !== b.title || a.content !== b.content || a.tags !== b.tags ||
+    a.permission !== b.permission || a.visibility !== b.visibility
 }
-
-const dirty = computed(() => editing.value && snapshot() !== baseline.value)
-
-/** 阅读态正文：开启时把 `OKB#123` / `OKB #123` 普通文本转成文献链接（不写回笔记） */
-const previewContent = computed(() =>
-  linkifyEnabled.value ? linkifyOkbRefs(selected.value?.content || '') : selected.value?.content || ''
-)
+const dirty = computed(() => editing.value && changed(draft.value, baseline.value))
+const delayedContent = useDebounce(computed(() => draft.value.content), 350)
+const references = computed(() => {
+  const ids = new Set<string>()
+  const linked = linkifyOkbRefs(editing.value ? delayedContent.value : selected.value?.content || '', ids)
+  return { ids: [...ids], linked }
+})
+const previewContent = computed(() => linkifyEnabled.value ? references.value.linked : selected.value?.content || '')
 
 /**
  * 阅读态的链接点击：同源的 `/assist/*` 链接（相对或绝对都算）走 SPA 路由
@@ -482,10 +436,7 @@ watch(
   }
 )
 
-/** 改权限只允许创建者 / 管理员（后端同样会校验，这里只控制控件可见） */
-const canChangePermission = computed(
-  () => creating.value || selected.value?.mine === true || tokenStore.isAdmin
-)
+
 
 function permissionLabel(value: NotePermission | string): string {
   return permissions.value.find((p) => p.value === value)?.label || String(value)
@@ -512,49 +463,85 @@ function formatTime(raw: string): string {
   )}:${pad(date.getMinutes())}`
 }
 
-// ── 列表 ────────────────────────────────────────────────
-
-let listSeq = 0
-async function reloadList() {
-  const seq = ++listSeq
-  listLoading.value = true
+const favoriting = ref(false)
+async function toggleFavorite() {
+  const n = selected.value
+  if (!n || favoriting.value) return
+  favoriting.value = true
   try {
-    const res = await listNotes({ q: keyword.value.trim(), mine: onlyMine.value })
-    if (seq !== listSeq) return
-    notes.value = res.notes
-    total.value = res.total
-    if (res.permissions?.length) permissions.value = res.permissions
-  } catch (e) {
-    if (seq === listSeq) showError(errorDetail(e, '加载笔记列表失败'))
-  } finally {
-    if (seq === listSeq) listLoading.value = false
-  }
+    const res = await setFavorite(n.id, !n.favorite)
+    if (selected.value?.id === n.id) selected.value.favorite = res.favorite
+    void sidebar.value?.reload()
+  } catch (e) { showError(errorDetail(e, '更新收藏失败')) }
+  finally { favoriting.value = false }
 }
 
-const searchDebounced = useDebounceFn(() => {
-  void reloadList()
-}, 300)
+const backlinks = ref<NoteMeta[]>([])
+const backlinkTotal = ref(0)
+const backlinkError = ref(false)
+const linksBusy = ref(false)
+let linkSeq = 0
+async function loadBacklinks(more = false) {
+  const seq = ++linkSeq
+  if (!more) {
+    backlinks.value = []
+    backlinkTotal.value = 0
+  }
+  backlinkError.value = false
+  if (!selected.value || !rightVisible.value) {
+    linksBusy.value = false
+    return
+  }
+  linksBusy.value = true
+  try {
+    const res = await listNotes({ backlink: selected.value.id, limit: 20, offset: backlinks.value.length })
+    if (seq !== linkSeq) return
+    backlinks.value.push(...res.notes)
+    backlinkTotal.value = res.total
+  } catch { if (seq === linkSeq) backlinkError.value = true }
+  finally { if (seq === linkSeq) linksBusy.value = false }
+}
+watch([selected, rightVisible], () => { void loadBacklinks() })
+async function copyLink() {
+  if (!selected.value) return
+  const id = selected.value.id
+  const link = '[笔记 #' + id + '](/assist/notes/' + id + ')'
+  try {
+    await navigator.clipboard.writeText(link)
+    showSuccess('已复制，粘贴到其他笔记可建立关联')
+  } catch { window.prompt('复制链接', link) }
+}
 
-watch(keyword, () => searchDebounced())
-watch(onlyMine, () => void reloadList())
-
-// ── 选择 / 新建 / 编辑 ──────────────────────────────────
-
+async function changeSetting(key: 'permission' | 'visibility', event: Event) {
+  const el = event.target as HTMLSelectElement
+  const next = el.value
+  el.value = draft.value[key]
+  if (editing.value) {
+    Object.assign(draft.value, { [key]: next })
+    return
+  }
+  const n = selected.value
+  if (!n || saving.value) return
+  saving.value = true
+  try {
+    if (key === 'visibility' && next === 'shared' && !await confirmShare()) return
+    applyNote(await updateNote(n.id, { [key]: next, base_revision: n.revision }))
+    void sidebar.value?.reload()
+  } catch (e) { showError(errorDetail(e, '修改失败，请重新打开笔记')) }
+  finally { saving.value = false }
+}
+function confirmShare() {
+  return confirmDlg.value?.show('改为共享？', '所有登录用户都将看到标题、标签和正文，编辑权限也将生效。')
+}
 function applyNote(note: Note) {
   selected.value = note
-  draft.value = {
-    title: note.title,
-    content: note.content,
-    permission: note.permission
-  }
-  baseline.value = snapshot()
-  // 换了一篇笔记（或刚保存完）时阅读区回到顶部，不继承上一篇的滚动位置
+  resetDraft()
   resetPreviewScroll()
 }
 
 function resetPreviewScroll() {
   void nextTick(() => {
-    if (previewRef.value) previewRef.value.scrollTop = 0
+    if (previewRef.value) window.scrollTo(0, 0)
   })
 }
 
@@ -593,147 +580,103 @@ function syncUrl(id: number | null, push = false) {
 }
 
 /** 真正去拉一篇笔记并切到阅读态（不碰 URL） */
-async function loadNote(id: number): Promise<boolean> {
+async function loadNote(id: number) {
+  const seq = ++detailSeq
+  loadingDetail.value = true
   try {
     const note = await getNote(id)
+    if (seq !== detailSeq) return
     applyNote(note)
-    editing.value = false
-    creating.value = false
-    conflict.value = false
-    if (isMobile.value) listOpen.value = false
-    return true
+    editing.value = creating.value = false
+    listOpen.value = false
   } catch (e) {
+    if (seq !== detailSeq) return
     showError(errorDetail(e, '读取笔记失败'))
-    return false
+    if (selected.value?.id !== id) syncUrl(null)
+    void sidebar.value?.reload()
+  } finally {
+    if (seq === detailSeq) loadingDetail.value = false
   }
 }
-
-/** 回到「没有选中任何笔记」的状态（URL 退回 `/assist/notes` 时用） */
 function clearSelection() {
+  ++detailSeq
+  loadingDetail.value = false
   selected.value = null
-  creating.value = false
-  editing.value = false
-  conflict.value = false
-  draft.value = { title: '', content: '', permission: 'owner' }
-  baseline.value = snapshot()
-  if (isMobile.value) listOpen.value = true
+  editing.value = creating.value = mobileRight.value = false
+  resetDraft()
+  listOpen.value = true
 }
-
-async function openNote(id: number) {
-  // 同一篇（可能地址栏刚退回列表态）：不丢草稿，只把 URL 补回来
-  if (selected.value?.id === id) {
-    if (isMobile.value) listOpen.value = false
-    syncUrl(id)
-    return
-  }
-  if (!(await confirmDiscard())) return
-  if (await loadNote(id)) syncUrl(id, true)
-}
-
-async function startNew() {
-  if (!(await confirmDiscard())) return
-  selected.value = null
-  creating.value = true
-  editing.value = true
-  conflict.value = false
-  draft.value = { title: '', content: '', permission: 'owner' }
-  baseline.value = snapshot()
+function openNote(id: number) {
+  if (saving.value) return
+  mobileRight.value = false
   if (isMobile.value) listOpen.value = false
-  // 还没 id，地址栏退回列表态
+  syncUrl(id, true)
+}
+async function startNew() {
+  if (saving.value || !(await confirmDiscard()) || saving.value) return
+  clearSelection()
+  creating.value = editing.value = true
+  if (isMobile.value) listOpen.value = false
   syncUrl(null)
 }
-
 function startEdit() {
-  if (!selected.value?.can_edit) return
+  if (!selected.value?.can_edit || saving.value) return
   editing.value = true
-  draft.value = {
-    title: selected.value.title,
-    content: selected.value.content,
-    permission: selected.value.permission
-  }
-  baseline.value = snapshot()
-  conflict.value = false
+  resetDraft()
 }
-
-/** 取消编辑：有修改先确认，然后回到阅读态（新建时连草稿一起丢弃） */
 async function cancelEdit() {
-  if (saving.value) return
-  if (!(await confirmDiscard())) return
-  conflict.value = false
-  if (creating.value) {
-    creating.value = false
-    editing.value = false
-    selected.value = null
-    draft.value = { title: '', content: '', permission: 'owner' }
-    baseline.value = snapshot()
-    return
-  }
-  if (selected.value) {
-    // 丢掉草稿，等同回到最近一次保存的内容
-    draft.value = {
-      title: selected.value.title,
-      content: selected.value.content,
-      permission: selected.value.permission
-    }
-    baseline.value = snapshot()
-  }
+  if (saving.value || !(await confirmDiscard())) return
+  if (creating.value) return clearSelection()
+  resetDraft()
   editing.value = false
 }
-
 function resetDraft() {
-  if (creating.value) {
-    draft.value = { title: '', content: '', permission: 'owner' }
-  } else if (selected.value) {
-    draft.value = {
-      title: selected.value.title,
-      content: selected.value.content,
-      permission: selected.value.permission
-    }
-  }
-  baseline.value = snapshot()
+  draft.value = noteDraft(selected.value)
+  baseline.value = { ...draft.value }
   conflict.value = false
 }
 
-// ── 保存 / 删除 ─────────────────────────────────────────
-
-/**
- * 保存：`force = true` 时不带 `base_updated_at`，用于「仍然覆盖」。
- * 新建走 POST，已有笔记走 PUT（带上读取时的 updated_at 做乐观并发）。
- */
 async function save(force: boolean) {
-  if (saving.value || !editing.value) return
+  if (saving.value || !editing.value || !dirty.value || loadingDetail.value) return
   saving.value = true
   try {
-    let saved: Note
-    if (creating.value) {
-      saved = await createNote({
-        title: draft.value.title,
-        content: draft.value.content,
-        permission: draft.value.permission
-      })
-    } else if (selected.value) {
-      // 只发真正改过的字段：内容锁（不可编辑）时把未变的标题/正文一起发上去
-      // 会被服务端当成「改内容」挡掉（创建者解锁权限就发不出去）。
-      const before = selected.value
-      const body: NotePayload = {}
-      if (draft.value.title !== before.title) body.title = draft.value.title
-      if (draft.value.content !== before.content) body.content = draft.value.content
-      if (draft.value.permission !== before.permission) body.permission = draft.value.permission
-      if (!force) body.base_updated_at = before.updated_at
-      saved = await updateNote(before.id, body)
-    } else {
-      return
+    const before = selected.value
+    const sent = { ...draft.value }
+    if (before?.visibility === 'private' && sent.visibility === 'shared' && !await confirmShare()) return
+    const body: NotePayload = {}
+    if (sent.title !== before?.title) body.title = sent.title
+    if (sent.content !== before?.content) body.content = sent.content
+    if (sent.tags !== baseline.value.tags || !before) body.tags = sent.tags.split(/[,，]/)
+    if (sent.permission !== before?.permission) body.permission = sent.permission
+    if (sent.visibility !== before?.visibility) body.visibility = sent.visibility
+    if (before) {
+      body.base_revision = before.revision
+      if (force) {
+        // 覆盖前再次核对可见性，不能把原本私有的草稿意外写进已共享的笔记。
+        const latest = await getNote(before.id)
+        if (latest.visibility !== before.visibility) {
+          showError('笔记可见性已改变，请先复制草稿并重新载入')
+          return
+        }
+        body.base_revision = latest.revision
+      }
     }
-    applyNote(saved)
-    creating.value = false
-    // 阅读优先：保存成功后回到阅读态，想继续写再点「编辑」
-    // （权限刚被改成「不可编辑」时本来也只能读）
-    editing.value = false
-    conflict.value = false
-    // 新建的笔记此时才有 id，把地址栏换成 `/assist/notes/<id>`
+    const saved = before ? await updateNote(before.id, body) : await createNote(body)
+    creating.value = conflict.value = false
+    // 请求返回前用户可能继续输入，只合并未再改动的字段。
+    if (changed(sent, draft.value)) {
+      selected.value = saved
+      baseline.value = noteDraft(saved)
+      for (const key of Object.keys(sent) as (keyof typeof sent)[]) {
+        if (draft.value[key] === sent[key]) Object.assign(draft.value, { [key]: baseline.value[key] })
+      }
+    } else {
+      applyNote(saved)
+      editing.value = false
+    }
     syncUrl(saved.id)
-    showSuccess('已保存')
-    void reloadList()
+    showSuccess(dirty.value ? '已保存，后续输入仍待保存' : '已保存')
+    void sidebar.value?.reload()
   } catch (e) {
     const err = e as { response?: { status?: number; data?: { detail?: string } } }
     if (err.response?.status === 409) {
@@ -748,34 +691,19 @@ async function save(force: boolean) {
 }
 
 async function reloadCurrent() {
-  if (!selected.value) return
-  try {
-    applyNote(await getNote(selected.value.id))
-    conflict.value = false
-    showSuccess('已载入最新内容')
-  } catch (e) {
-    showError(errorDetail(e, '重新载入失败'))
-  }
+  if (selected.value && await confirmDiscard()) await loadNote(selected.value.id)
 }
-
 async function removeCurrent() {
-  if (!selected.value) return
-  const title = selected.value.title || '无标题笔记'
-  const ok = await confirmDlg.value?.show('删除笔记？', `「${title}」将被删除，且不可恢复。`)
-  if (ok !== true) return
+  const n = selected.value
+  if (!n || saving.value) return
   saving.value = true
   try {
-    await deleteNote(selected.value.id)
+    if (!await confirmDlg.value?.show('删除笔记？', '「' + n.title + '」将被删除，且不可恢复。')) return
+    await deleteNote(n.id)
     showSuccess('已删除')
-    selected.value = null
-    creating.value = false
-    editing.value = false
-    conflict.value = false
-    draft.value = { title: '', content: '', permission: 'owner' }
-    baseline.value = snapshot()
-    // 笔记没了，地址栏退回列表态
+    clearSelection()
     syncUrl(null)
-    void reloadList()
+    void sidebar.value?.reload()
   } catch (e) {
     showError(errorDetail(e, '删除失败'))
   } finally {
@@ -786,12 +714,13 @@ async function removeCurrent() {
 // ── 离开保护 ────────────────────────────────────────────
 
 function onBeforeUnload(event: BeforeUnloadEvent) {
-  if (!dirty.value) return
+  if (!dirty.value && !saving.value) return
   event.preventDefault()
   event.returnValue = ''
 }
 
 onBeforeRouteLeave(async () => {
+  if (saving.value) return false
   if (!dirty.value) return true
   return await confirmDiscard()
 })
@@ -803,38 +732,35 @@ onBeforeRouteLeave(async () => {
 onBeforeRouteUpdate(async (to) => {
   const nextId = parseNoteId(to.params.id)
   if (nextId === (selected.value?.id ?? null)) return true
-  return await confirmDiscard()
+  return !saving.value && await confirmDiscard()
 })
 
 /** 地址栏里的 id 变了（前进/后退、外链、手改地址）→ 按 URL 重新载入 */
-watch(
-  () => route.params.id,
-  async () => {
-    const id = routeNoteId()
-    if (id === null) {
-      // 正在新建（还没有 id）时保持编辑态
-      if (!creating.value) clearSelection()
-      return
-    }
-    if (id === selected.value?.id) return
-    // 拉不到（已删 / 无权限 / id 不存在）→ 地址栏退回列表态
-    if (!(await loadNote(id))) syncUrl(null)
+watch(() => route.params.id, () => {
+  const id = routeNoteId()
+  if (id === null) {
+    if (!creating.value) clearSelection()
+  } else if (id !== selected.value?.id) {
+    clearSelection()
+    void loadNote(id)
   }
-)
-
+}, { immediate: true })
+function saveShortcut(e: KeyboardEvent) {
+  if (editing.value && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault()
+    if (!conflict.value) void save(false)
+  }
+}
 onMounted(() => {
+  window.addEventListener('scroll', onPreviewScroll, { passive: true })
   window.addEventListener('beforeunload', onBeforeUnload)
-  void reloadList()
-  // 直接打开 `/assist/notes/<id>`（收藏、外链、刷新）
-  const initial = routeNoteId()
-  if (initial !== null) {
-    void loadNote(initial).then((ok) => {
-      if (!ok) syncUrl(null)
-    })
-  }
+  window.addEventListener('keydown', saveShortcut, true)
 })
-
 onBeforeUnmount(() => {
+  ++detailSeq
+  ++linkSeq
+  window.removeEventListener('scroll', onPreviewScroll)
+  window.removeEventListener('keydown', saveShortcut, true)
   window.removeEventListener('beforeunload', onBeforeUnload)
   if (scrollRaf) window.cancelAnimationFrame(scrollRaf)
 })
@@ -883,20 +809,6 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-.nv-search {
-  width: 200px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-size: 13px;
-  background: var(--bg-white);
-  color: var(--text);
-}
-
-.nv-search:focus {
-  outline: none;
-  border-color: var(--primary);
-}
 
 .nv-chip {
   padding: 7px 12px;
@@ -915,20 +827,16 @@ onBeforeUnmount(() => {
   color: var(--primary-dark);
 }
 
-/* ── 主体：列表 + 正文 ── */
-.nv-body {
-  display: grid;
-  grid-template-columns: 300px minmax(0, 1fr);
-  gap: 12px;
-  flex: 1;
-  min-height: 0;
-}
-
-/* 侧栏收起：只剩正文一列（v-show 只隐藏元素，列宽还得靠这里改） */
-.nv-body.no-sidebar {
-  grid-template-columns: minmax(0, 1fr);
-}
-
+.nv-body { display: flex; gap: 12px; flex: 1; min-height: 0; min-width: 0; }
+.nv-main { flex: 1; overflow: auto; }
+.nv-list { flex: 0 0 clamp(235px, 22vw, 300px); }
+.nv-right { flex-basis: clamp(190px, 17vw, 250px); font-size: 13px; }
+.nv-right h4 { margin: 14px 0 4px; padding-top: 12px; border-top: 1px solid var(--border); }
+.nv-right small { color: var(--text-secondary); }
+.nv-right a { color: var(--primary-dark); }
+.nv-right .nv-link { align-self: flex-start; }
+.nv-side-scroll > * { flex-shrink: 0; }
+.nv-tags { font-size: 13px; font-weight: 400; }
 .nv-list {
   display: flex;
   flex-direction: column;
@@ -942,7 +850,7 @@ onBeforeUnmount(() => {
   min-height: 0;
 }
 
-/* 侧栏头部：列表 / 大纲 切换 */
+/* 关联栏头部 */
 .nv-side-head {
   display: flex;
   align-items: center;
@@ -953,37 +861,6 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border);
 }
 
-.nv-side-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 2px;
-  background: var(--bg-hover);
-  border-radius: 999px;
-}
-
-.nv-side-tab {
-  padding: 5px 12px;
-  border: none;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 12px;
-  cursor: pointer;
-  min-height: 30px;
-}
-
-.nv-side-tab.active {
-  background: var(--bg-white);
-  color: var(--primary-dark);
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}
-
-.nv-side-count {
-  color: var(--text-muted);
-  font-size: 12px;
-  white-space: nowrap;
-}
 
 /* 侧栏内容区（列表 / 大纲各自滚动） */
 .nv-side-scroll {
@@ -1056,64 +933,6 @@ onBeforeUnmount(() => {
   line-height: 1.6;
 }
 
-.nv-item {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 10px 12px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
-}
-
-.nv-item:hover {
-  background: var(--bg-hover);
-}
-
-.nv-item.active {
-  background: var(--primary-light);
-  border-color: var(--primary);
-}
-
-.nv-item-title {
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nv-item-excerpt {
-  margin-top: 3px;
-  font-size: 12px;
-  color: var(--text-secondary);
-  line-height: 1.5;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-}
-
-.nv-item-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--text-muted);
-  flex-wrap: wrap;
-}
-
-.nv-item-owner,
-.nv-item-time {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 /* ── 正文区 ── */
 .nv-main {
@@ -1315,6 +1134,29 @@ onBeforeUnmount(() => {
   font-size: 14px;
 }
 
+/* 阅读态按文章自然排版，只有编辑器需要固定高度。 */
+.nv-reading {
+  height: auto;
+  min-height: 0;
+}
+.nv-reading .nv-body { align-items: flex-start; }
+.nv-reading .nv-main {
+  overflow: visible;
+  border: 0;
+  padding: 0 12px;
+  background: transparent;
+  overflow-wrap: anywhere;
+}
+.nv-reading .nv-editor { flex: none; height: auto; min-height: 0; }
+.nv-reading .nv-preview { position: static; overflow: visible; padding: 0; font-size: 16px; }
+@media (min-width: 769px) {
+  .nv-reading .nv-list {
+    position: sticky;
+    top: 69px;
+    max-height: calc(100dvh - 81px);
+  }
+}
+
 /* ── 移动端 ── */
 @media (max-width: 768px) {
   .notes-view {
@@ -1327,7 +1169,7 @@ onBeforeUnmount(() => {
   }
 
   .nv-list {
-    max-height: none;
+    max-height: 72dvh;
   }
 
   /* 移动端侧栏不再撑满整页，内部滚动（大纲太长时也不会把正文顶走） */
@@ -1335,6 +1177,7 @@ onBeforeUnmount(() => {
     max-height: 58vh;
   }
 
+  .nv-reading .nv-main { padding: 0; }
   .nv-main {
     margin-top: 10px;
   }
@@ -1344,11 +1187,7 @@ onBeforeUnmount(() => {
     min-height: 320px;
   }
 
-  .nv-search {
-    flex: 1;
-    min-width: 120px;
-    width: auto;
-  }
+  .nv-chip, .nv-outline-item, .nv-select { min-height: 44px; }
 
   .nv-bar-actions {
     width: 100%;

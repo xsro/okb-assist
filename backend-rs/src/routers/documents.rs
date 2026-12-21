@@ -391,6 +391,7 @@ pub struct ListQuery {
 #[derive(Debug, Serialize)]
 pub struct DocumentOut {
     pub id: i64,
+    pub is_arxiv_doi: bool,
     pub filename: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
@@ -533,6 +534,7 @@ async fn doc_to_out(doc: &Document, settings: &Settings, db: &Database) -> Docum
 
     DocumentOut {
         id: doc.id,
+        is_arxiv_doi: doc.doi.as_deref().is_some_and(crate::services::arxiv::is_arxiv_doi),
         filename: doc.filename.clone(),
         file_path: Some(paths::get_pdf_path(settings, doc.id)),
         markdown_path: Some(paths::get_markdown_path(settings, doc.id)),

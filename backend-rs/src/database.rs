@@ -132,7 +132,7 @@ impl Database {
         .await?;
 
         // ── 笔记（Markdown，独立于文献库）──────────────────
-        // 所有登录用户可见；每条笔记自带编辑权限（readonly / owner / all）。
+        // 旧笔记默认共享；可见性先于内容编辑权限。
         // 权限判定唯一实现在 `routers::notes`，改规则只改那里。
         sqlx::query(
             r#"
@@ -145,12 +145,29 @@ impl Database {
                 updated_by TEXT NOT NULL DEFAULT '',
                 permission TEXT NOT NULL DEFAULT 'owner',
                 created_at TEXT NOT NULL DEFAULT '',
+                visibility TEXT NOT NULL DEFAULT 'shared',
+                tags TEXT NOT NULL DEFAULT '[]',
+                revision INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL DEFAULT ''
             )
             "#,
         )
         .execute(&self.pool)
         .await?;
+        for (column, definition) in [
+            ("visibility", "TEXT NOT NULL DEFAULT 'shared'"),
+            ("tags", "TEXT NOT NULL DEFAULT '[]'"),
+            ("revision", "INTEGER NOT NULL DEFAULT 1"),
+        ] {
+            if !Self::has_column(&self.pool, "notes", column).await? {
+                sqlx::query(&format!("ALTER TABLE notes ADD COLUMN {column} {definition}"))
+                    .execute(&self.pool).await?;
+            }
+        }
+        sqlx::query("CREATE TABLE IF NOT EXISTS note_favorites (
+            user_id TEXT NOT NULL, note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+            PRIMARY KEY(user_id, note_id)
+        )").execute(&self.pool).await?;
 
         // ── 轻量迁移 ─────────────────────────────────
         // `CREATE TABLE IF NOT EXISTS` 不会给已有库补列，后加的列在这里逐个补齐。

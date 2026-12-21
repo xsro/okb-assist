@@ -31,6 +31,7 @@ export interface Document {
   year: number | null
   doc_type: string | null
   doi: string | null
+  is_arxiv_doi?: boolean
   abstract: string | null
   keywords: string | null
   /** 翻译元数据：语言码 → 字段；无翻译时后端返回 `{}` */

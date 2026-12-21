@@ -16,6 +16,7 @@
 
 import { ref, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { marked, Renderer } from 'marked'
+import DOMPurify from 'dompurify'
 import type { ChunkInfo } from '@/types/document'
 import { extractMathPlaceholders, loadMathJax, type MathMode } from '@/utils/mathRenderer'
 
@@ -93,7 +94,7 @@ function renderChunk(content: string, chunkId: number, startLine?: number) {
         + `<span class="ip-icon">🖼</span>`
         + (alt ? `<span class="ip-alt">${alt}</span>` : '')
         + `<a class="ip-view-btn" href="${viewUrl}" target="_blank" rel="noopener"`
-        + ` onclick="event.stopPropagation();">查看图片</a>`
+        + `>查看图片</a>`
         + `<button class="ip-load-btn" data-load-img>点击加载</button></span>`
     }
     return Renderer.prototype.image.call(renderer, e)
@@ -128,7 +129,16 @@ function renderChunk(content: string, chunkId: number, startLine?: number) {
       startLine
     )
     const piece = document.createElement('div')
-    piece.innerHTML = tokenHtml
+    // Markdown 可能来自其他账号。即使调用方标为 trusted，也不能跳过净化。
+    piece.append(DOMPurify.sanitize(tokenHtml, {
+      RETURN_DOM_FRAGMENT: true,
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed'],
+      FORBID_ATTR: ['style', 'srcset'],
+    }))
+    if (token.type === 'heading' && piece.firstElementChild) {
+      piece.firstElementChild.setAttribute('data-heading-line', String(tokenLine + 1))
+    }
     while (piece.firstChild) {
       const node = piece.firstChild
       if (annotate && node.nodeType === Node.ELEMENT_NODE) {
@@ -321,7 +331,12 @@ function enqueueMath(el: HTMLElement) {
 function processFormulas(deadline: IdleDeadline) {
   const BUDGET_MS = 8
 
-  while (pendingQueue.length > 0 && deadline.timeRemaining() > BUDGET_MS) {
+  // 空闲预算可能始终不足 8ms（含 setTimeout 兜底），每轮至少处理一项。
+  const start = performance.now()
+  let processed = false
+  while (pendingQueue.length > 0 && (!processed ||
+    (deadline.timeRemaining() > 1 && performance.now() - start < BUDGET_MS))) {
+    processed = true
     const item = pendingQueue.shift()!
     if (!item.el.isConnected) continue // DOM 中已不存在
 
@@ -388,9 +403,6 @@ function renderMathElement(
   if (Math.abs(delta) > 1) window.scrollBy(0, delta)
 }
 
-function escapeAttr(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
 
 /** 从 data 属性里读行号（1-based）；无效值返回 undefined */
 function parseMathLine(v?: string | null): number | undefined {
@@ -421,9 +433,9 @@ function mathErrorHtml(
       + ` title="在 Markdown 编辑器中编辑第 ${lineStart}${end !== lineStart ? `-${end}` : ''} 行"`
       + `>✎ 编辑</button>`
     : ''
-  return `<span class="${cls}" title="LaTeX：${escapeAttr(latex)}">`
+  return `<span class="${cls}" title="LaTeX：${escapeHtml(latex)}">`
     + `<span class="math-error-icon">⚠</span>`
-    + `<span class="math-error-text">公式渲染失败：${escapeAttr(msg)}</span>`
+    + `<span class="math-error-text">公式渲染失败：${escapeHtml(msg)}</span>`
     + editBtn
     + `</span>`
 }

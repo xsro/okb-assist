@@ -97,6 +97,11 @@ onUnmounted(() => {
   max-width: 1400px;
   margin: 0 auto;
 }
+/* 笔记阅读态使用整页宽度，编辑态和其他页面保留原布局。 */
+.main-content:has(:deep(.nv-reading)) {
+  max-width: none;
+  background: var(--bg-white);
+}
 .main-content-bare {
   height: 100vh;
   min-height: 0;

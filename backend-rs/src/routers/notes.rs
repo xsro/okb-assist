@@ -2,21 +2,20 @@
 //!
 //! 设计约定（改动前先读这一节）：
 //!
-//! - **可见性**：只要登录就能看到全部笔记（列表 + 正文），不做目录/私有可见性；
-//!   笔记网盘、文献库完全独立，不参与解析、不进向量库。
+//! - 共享笔记所有登录用户可读；私有笔记仅创建者可见，管理员也不例外。
 //! - **编辑权限（每条独立，存在 `notes.permission`）**：
 //!   - `readonly`：内容锁定 —— 除管理员外**任何人**都不能改标题/正文（创建者也不行）；
 //!     创建者/管理员仍可改权限（否则永久锁死）与删除；
 //!   - `owner`：只有创建者可以改（管理员同样可以 —— 管理员的超级权限）；
 //!   - `all`：所有登录用户都可以改。
 //! - **删除权限**：创建者或管理员。
-//! - **管理员是超级权限**：任何笔记都能改、能删、能改权限（与「不可编辑」的关系见上）。
+//! - 管理员的管理权限仅适用于可见笔记。
 //! - **权限判定只在服务端做**：响应里直接下发 `mine` / `can_edit` / `can_delete`，
 //!   前端不再按角色/创建者重算一遍，避免两套规则漂移（与 `doc_type` / `i18n` 同一套路）。
 //! - **存储**：SQLite `notes` 表（`database.rs::init()` 建表），正文上限 1 MiB。
-//! - **并发编辑**：`PUT` 可带 `base_updated_at`（取自上次读取的 `updated_at`），
-//!   不一致返回 409 + `code: "conflict"`，由前端提示「已被他人修改」；
-//!   不带则跳过校验（管理员/创建者强制覆盖时用）。
+//! - 保存按 revision 原子比较并递增；兼容旧客户端的 base_updated_at。
+
+mod mentions;
 
 use std::sync::Arc;
 
@@ -49,6 +48,11 @@ pub fn router() -> axum::Router<()> {
     axum::Router::new()
         .route("/assist/api/notes", get(list_notes).post(create_note))
         .route("/assist/api/notes/", get(list_notes).post(create_note))
+        .route("/assist/api/notes/mentions/:doc_id", get(mentions::list))
+        .route(
+            "/assist/api/notes/:id/favorite",
+            axum::routing::put(set_favorite),
+        )
         .route(
             "/assist/api/notes/:id",
             get(get_note).put(update_note).delete(delete_note),
@@ -102,11 +106,15 @@ impl NotePermission {
     /// 解析用户输入（宽容大小写与常见别名）；未知值返回 `None` 由调用方决定报错还是取默认值
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
-            "readonly" | "read-only" | "locked" | "none" | "不可编辑" => Some(NotePermission::ReadOnly),
+            "readonly" | "read-only" | "locked" | "none" | "不可编辑" => {
+                Some(NotePermission::ReadOnly)
+            }
             "owner" | "creator" | "owner-only" | "creator-only" | "仅创建者可编辑" => {
                 Some(NotePermission::Owner)
             }
-            "all" | "everyone" | "anyone" | "public" | "所有人可编辑" => Some(NotePermission::All),
+            "all" | "everyone" | "anyone" | "public" | "所有人可编辑" => {
+                Some(NotePermission::All)
+            }
             _ => None,
         }
     }
@@ -118,16 +126,20 @@ impl NotePermission {
 
     /// 下拉框选项（列表接口下发，前端不另写词表）
     fn options() -> Vec<Value> {
-        [NotePermission::ReadOnly, NotePermission::Owner, NotePermission::All]
-            .iter()
-            .map(|p| {
-                json!({
-                    "value": p.as_str(),
-                    "label": p.label(),
-                    "desc": p.desc(),
-                })
+        [
+            NotePermission::ReadOnly,
+            NotePermission::Owner,
+            NotePermission::All,
+        ]
+        .iter()
+        .map(|p| {
+            json!({
+                "value": p.as_str(),
+                "label": p.label(),
+                "desc": p.desc(),
             })
-            .collect()
+        })
+        .collect()
     }
 }
 
@@ -170,32 +182,54 @@ struct NoteRow {
     permission: String,
     created_at: String,
     updated_at: String,
+    visibility: String,
+    tags: String,
+    revision: i64,
+    #[sqlx(default)]
+    favorite: bool,
+    #[sqlx(default)]
+    content_chars: Option<i64>,
 }
 
-/// 列表行：正文只取开头 `EXCERPT_CHARS` 个字符，避免一次读出全库正文
-#[derive(Debug, Clone, FromRow)]
-struct NoteListRow {
-    id: i64,
-    title: String,
-    excerpt: String,
-    content_chars: i64,
-    owner_id: String,
-    owner_name: String,
-    updated_by: String,
-    permission: String,
-    created_at: String,
-    updated_at: String,
+// 所有查询（包括聚合和关联）均先按主体限定可见范围。
+const VISIBLE: &str = "(notes.visibility = 'shared' OR notes.owner_id = ?)";
+const FAVORITE: &str =
+    "EXISTS(SELECT 1 FROM note_favorites f WHERE f.note_id = notes.id AND f.user_id = ?)";
+const LIST_COLUMNS: &str = "id, title, substr(content, 1, 240) AS content, length(content) AS content_chars,
+    owner_id, owner_name, updated_by, permission, created_at, updated_at, visibility, tags, revision";
+
+fn personal(p: &Principal) -> bool {
+    p.via != crate::auth::CredentialKind::LocalSubnet
 }
 
-/// 列表的 SELECT 列（顺序与 `NoteListRow` 一致）
-const LIST_COLUMNS: &str = "id, title, \
-     COALESCE(substr(content, 1, 240), '') AS excerpt, \
-     COALESCE(length(content), 0) AS content_chars, \
-     owner_id, owner_name, updated_by, permission, created_at, updated_at";
+fn normalize_tags(tags: Vec<String>) -> Result<String, Response> {
+    let mut out = Vec::new();
+    for tag in tags {
+        let t = tag.trim().trim_start_matches('#').trim();
+        if t.is_empty() || out.iter().any(|s: &String| s == t) {
+            continue;
+        }
+        if t.chars().count() > 32
+            || out.len() >= 20
+            || t.contains([',', '，'])
+            || t.chars().any(char::is_control)
+        {
+            return Err(bad_request(
+                "最多 20 个标签，每个不超过 32 字，不能含逗号或控制字符",
+            ));
+        }
+        out.push(t.to_owned());
+    }
+    Ok(json!(out).to_string())
+}
 
-/// 详情的 SELECT 列（顺序与 `NoteRow` 一致）
-const NOTE_COLUMNS: &str = "id, title, content, owner_id, owner_name, updated_by, \
-     permission, created_at, updated_at";
+fn conflict() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({"code":"conflict", "detail":"笔记已变更，请重新载入或确认覆盖"})),
+    )
+        .into_response()
+}
 
 // ── 请求体 ──────────────────────────────────────────────
 
@@ -213,6 +247,9 @@ struct NotePayload {
     /// 乐观并发：上次读取到的 `updated_at`；不一致返回 409
     #[serde(default)]
     base_updated_at: Option<String>,
+    base_revision: Option<i64>,
+    visibility: Option<String>,
+    tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -220,7 +257,12 @@ struct ListQuery {
     /// 关键词（标题或正文，忽略大小写，LIKE 通配符已转义）
     #[serde(default)]
     q: Option<String>,
-    /// 只看自己创建的（`1` / `true` / `yes` / `on`）
+    tag: Option<String>,
+    favorite: Option<String>,
+    visibility: Option<String>,
+    /// 引用指定笔记的站内 Markdown 链接
+    backlink: Option<i64>,
+    /// 只看自己创建的
     #[serde(default)]
     mine: Option<String>,
     /// 按编辑权限过滤
@@ -234,14 +276,38 @@ struct ListQuery {
 
 // ── 处理函数 ────────────────────────────────────────────
 
-/// `GET /assist/api/notes` —— 列出全部笔记（所有登录用户可见）
+/// 列出当前用户可见的笔记。
 async fn list_notes(
     Extension(db): Extension<Arc<Database>>,
     Extension(principal): Extension<Principal>,
     Query(query): Query<ListQuery>,
 ) -> Response {
-    let mut where_sql = String::from(" WHERE 1=1");
-    let mut binds: Vec<String> = Vec::new();
+    let mut where_sql = format!(" WHERE {VISIBLE}");
+    let mut binds = vec![principal.user_id.clone()];
+    if let Some(tag) = query.tag.as_deref().filter(|s| !s.is_empty()) {
+        where_sql.push_str(" AND EXISTS(SELECT 1 FROM json_each(notes.tags) WHERE value = ?)");
+        binds.push(tag.to_owned());
+    }
+    if truthy(query.favorite.as_deref()) {
+        where_sql.push_str(&format!(" AND {FAVORITE}"));
+        binds.push(principal.user_id.clone());
+    }
+    if let Some(vis) = query.visibility {
+        if !matches!(vis.as_str(), "private" | "shared") {
+            return bad_request("可见性无效");
+        }
+        where_sql.push_str(" AND visibility = ?");
+        binds.push(vis);
+    }
+    if let Some(id) = query.backlink {
+        where_sql.push_str(&format!(" AND id != ? AND instr(content, ?) > 0 AND EXISTS(SELECT 1 FROM notes WHERE id = ? AND {VISIBLE})"));
+        binds.extend([
+            id.to_string(),
+            format!("](/assist/notes/{id})"),
+            id.to_string(),
+            principal.user_id.clone(),
+        ]);
+    }
 
     let keyword = query.q.as_deref().map(str::trim).unwrap_or("");
     if !keyword.is_empty() {
@@ -282,10 +348,9 @@ async fn list_notes(
     };
 
     let list_sql = format!(
-        "SELECT {} FROM notes{} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
-        LIST_COLUMNS, where_sql
+        "SELECT {LIST_COLUMNS}, {FAVORITE} AS favorite FROM notes{where_sql} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?"
     );
-    let mut list_q = sqlx::query_as::<_, NoteListRow>(&list_sql);
+    let mut list_q = sqlx::query_as::<_, NoteRow>(&list_sql).bind(&principal.user_id);
     for value in &binds {
         list_q = list_q.bind(value.as_str());
     }
@@ -296,10 +361,22 @@ async fn list_notes(
         Err(e) => return server_error(format!("读取笔记列表失败: {}", e)),
     };
 
+    let tags = if offset == 0 && query.backlink.is_none() {
+        match sqlx::query_scalar::<_, String>(&format!(
+            "SELECT DISTINCT value FROM notes, json_each(notes.tags) WHERE {VISIBLE} ORDER BY value COLLATE NOCASE"
+        )).bind(&principal.user_id).fetch_all(db.pool()).await {
+            Ok(tags) => tags,
+            Err(e) => return server_error(format!("读取标签失败: {e}")),
+        }
+    } else {
+        vec![]
+    };
     let notes: Vec<Value> = rows.iter().map(|row| list_json(row, &principal)).collect();
     Json(json!({
         "count": notes.len(),
         "total": total,
+        "tags": tags,
+        "personal": personal(&principal),
         "limit": limit,
         "offset": offset,
         "notes": notes,
@@ -314,7 +391,7 @@ async fn get_note(
     Extension(principal): Extension<Principal>,
     Path(id): Path<i64>,
 ) -> Response {
-    match fetch_note(&db, id).await {
+    match fetch_note(&db, id, &principal).await {
         Ok(Some(row)) => {
             let mut value = list_json(&row, &principal);
             value["content"] = json!(row.content);
@@ -346,46 +423,27 @@ async fn create_note(
         _ => NotePermission::Owner,
     };
 
-    let now = now_ts();
-    let owner_name = owner_display_name(&principal);
-
-    let result = sqlx::query(
-        "INSERT INTO notes \
-         (title, content, owner_id, owner_name, updated_by, permission, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(&title)
-    .bind(&content)
-    .bind(&principal.user_id)
-    .bind(&owner_name)
-    .bind(&owner_name)
-    .bind(permission.as_str())
-    .bind(&now)
-    .bind(&now)
-    .execute(db.pool())
-    .await;
-
-    let id = match result {
-        Ok(r) => r.last_insert_rowid(),
-        Err(e) => return server_error(format!("新建笔记失败: {}", e)),
+    let visibility = payload.visibility.as_deref().unwrap_or("shared");
+    if !matches!(visibility, "shared" | "private") {
+        return bad_request("可见性无效");
+    }
+    if visibility == "private" && !personal(&principal) {
+        return forbidden("私有笔记需要个人账号");
+    }
+    let tags = match normalize_tags(payload.tags.unwrap_or_default()) {
+        Ok(t) => t,
+        Err(e) => return e,
     };
-
-    tracing::info!(
-        note_id = id,
-        user = %principal.username,
-        permission = permission.as_str(),
-        chars = content.chars().count(),
-        "新建笔记"
-    );
-
-    match fetch_note(&db, id).await {
-        Ok(Some(row)) => {
-            let mut value = list_json(&row, &principal);
-            value["content"] = json!(row.content);
-            (StatusCode::CREATED, Json(value)).into_response()
-        }
-        Ok(None) => server_error("新建后读取笔记失败".to_string()),
-        Err(e) => server_error(format!("新建后读取笔记失败: {}", e)),
+    let now = now_ts();
+    let owner = owner_display_name(&principal);
+    match sqlx::query_as::<_, NoteRow>("INSERT INTO notes
+        (title, content, owner_id, owner_name, updated_by, permission, created_at, updated_at, visibility, tags)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *")
+        .bind(title).bind(content).bind(&principal.user_id).bind(&owner).bind(&owner)
+        .bind(permission.as_str()).bind(&now).bind(&now).bind(visibility).bind(tags)
+        .fetch_one(db.pool()).await {
+        Ok(row) => (StatusCode::CREATED, Json(detail_json(row, &principal))).into_response(),
+        Err(e) => server_error(format!("新建笔记失败: {e}")),
     }
 }
 
@@ -396,7 +454,7 @@ async fn update_note(
     Path(id): Path<i64>,
     Json(payload): Json<NotePayload>,
 ) -> Response {
-    let row = match fetch_note(&db, id).await {
+    let row = match fetch_note(&db, id, &principal).await {
         Ok(Some(row)) => row,
         Ok(None) => return not_found("笔记不存在"),
         Err(e) => return server_error(format!("读取笔记失败: {}", e)),
@@ -415,19 +473,31 @@ async fn update_note(
         });
     }
 
-    // 乐观并发：客户端带上读到的 updated_at，不一致说明期间有人改过
-    if let Some(base) = payload.base_updated_at.as_deref() {
-        if !base.is_empty() && base != row.updated_at {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "code": "conflict",
-                    "detail": "笔记已被他人修改，请重新载入后再保存",
-                    "updated_at": row.updated_at,
-                })),
-            )
-                .into_response();
-        }
+    if payload.base_revision.is_some_and(|v| v != row.revision)
+        || payload
+            .base_updated_at
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && v != row.updated_at)
+    {
+        return conflict();
+    }
+    let visibility = payload.visibility.as_deref().unwrap_or(&row.visibility);
+    if !matches!(visibility, "shared" | "private") {
+        return bad_request("可见性无效");
+    }
+    if visibility != row.visibility && (row.owner_id != principal.user_id || !personal(&principal))
+    {
+        return forbidden("只有创建者本人可切换可见性");
+    }
+    let tags = match payload.tags {
+        Some(tags) => match normalize_tags(tags) {
+            Ok(t) => t,
+            Err(e) => return e,
+        },
+        None => row.tags.clone(),
+    };
+    if content_locked && tags != row.tags {
+        return forbidden("无权修改标签");
     }
 
     // 改权限只允许创建者/管理员；其他人即使能改正文也不能顺手改权限
@@ -455,42 +525,30 @@ async fn update_note(
         None => row.title.clone(),
     };
 
-    let now = now_ts();
-    let editor = owner_display_name(&principal);
-    let result = sqlx::query(
-        "UPDATE notes SET title = ?, content = ?, permission = ?, updated_by = ?, updated_at = ? \
-         WHERE id = ?",
+    // 强制覆盖也只允许写入刚刚鉴权的版本。
+    match sqlx::query_as::<_, NoteRow>(
+        "UPDATE notes SET title = ?, content = ?, permission = ?,
+        updated_by = ?, updated_at = ?, visibility = ?, tags = ?, revision = revision + 1
+        WHERE id = ? AND revision = ? RETURNING *",
     )
-    .bind(&title)
-    .bind(&content)
+    .bind(title)
+    .bind(content)
     .bind(permission.as_str())
-    .bind(&editor)
-    .bind(&now)
+    .bind(owner_display_name(&principal))
+    .bind(now_ts())
+    .bind(visibility)
+    .bind(tags)
     .bind(id)
-    .execute(db.pool())
-    .await;
-
-    if let Err(e) = result {
-        return server_error(format!("保存笔记失败: {}", e));
-    }
-
-    tracing::info!(
-        note_id = id,
-        user = %principal.username,
-        permission = permission.as_str(),
-        permission_changed = permission != current_permission,
-        chars = content.chars().count(),
-        "保存笔记"
-    );
-
-    match fetch_note(&db, id).await {
-        Ok(Some(row)) => {
-            let mut value = list_json(&row, &principal);
-            value["content"] = json!(row.content);
-            Json(value).into_response()
+    .bind(row.revision)
+    .fetch_optional(db.pool())
+    .await
+    {
+        Ok(Some(mut saved)) => {
+            saved.favorite = row.favorite;
+            Json(detail_json(saved, &principal)).into_response()
         }
-        Ok(None) => not_found("笔记不存在"),
-        Err(e) => server_error(format!("保存后读取笔记失败: {}", e)),
+        Ok(None) => conflict(),
+        Err(e) => server_error(format!("保存笔记失败: {e}")),
     }
 }
 
@@ -500,7 +558,7 @@ async fn delete_note(
     Extension(principal): Extension<Principal>,
     Path(id): Path<i64>,
 ) -> Response {
-    let row = match fetch_note(&db, id).await {
+    let row = match fetch_note(&db, id, &principal).await {
         Ok(Some(row)) => row,
         Ok(None) => return not_found("笔记不存在"),
         Err(e) => return server_error(format!("读取笔记失败: {}", e)),
@@ -510,19 +568,21 @@ async fn delete_note(
         return forbidden("只有创建者或管理员可以删除该笔记");
     }
 
-    if let Err(e) = sqlx::query("DELETE FROM notes WHERE id = ?")
+    match sqlx::query("DELETE FROM notes WHERE id = ? AND revision = ?")
         .bind(id)
+        .bind(row.revision)
         .execute(db.pool())
         .await
     {
-        return server_error(format!("删除笔记失败: {}", e));
+        Ok(r) if r.rows_affected() == 0 => return conflict(),
+        Err(e) => return server_error(format!("删除笔记失败: {e}")),
+        _ => (),
     }
 
     tracing::info!(
         note_id = id,
         user = %principal.username,
         owner = %row.owner_name,
-        title = %row.title,
         "删除笔记"
     );
 
@@ -531,113 +591,94 @@ async fn delete_note(
 
 // ── 内部工具 ────────────────────────────────────────────
 
-async fn fetch_note(db: &Database, id: i64) -> Result<Option<NoteRow>, sqlx::Error> {
-    sqlx::query_as::<_, NoteRow>(&format!("SELECT {} FROM notes WHERE id = ?", NOTE_COLUMNS))
-        .bind(id)
-        .fetch_optional(db.pool())
-        .await
+#[derive(Deserialize)]
+struct FavoritePayload {
+    favorite: bool,
 }
 
-/// 列表项 JSON（`NoteListRow` 与 `NoteRow` 都能用：两者字段同名同类型）
-fn list_json<T: NoteRowLike>(row: &T, principal: &Principal) -> Value {
-    let permission = NotePermission::from_db(row.permission());
-    let mine = !row.owner_id().is_empty() && row.owner_id() == principal.user_id;
+async fn set_favorite(
+    Extension(db): Extension<Arc<Database>>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<i64>,
+    Json(body): Json<FavoritePayload>,
+) -> Response {
+    if !personal(&p) {
+        return forbidden("收藏需要个人账号");
+    }
+    // 仅写个人偏好，不改变笔记版本、排序或最后编辑者。
+    let sql = if body.favorite {
+        format!("INSERT OR IGNORE INTO note_favorites(user_id, note_id) SELECT ?, id FROM notes WHERE id = ? AND {VISIBLE}")
+    } else {
+        format!("DELETE FROM note_favorites WHERE user_id = ? AND note_id IN (SELECT id FROM notes WHERE id = ? AND {VISIBLE})")
+    };
+    match sqlx::query(&sql)
+        .bind(&p.user_id)
+        .bind(id)
+        .bind(&p.user_id)
+        .execute(db.pool())
+        .await
+    {
+        Ok(result) => {
+            // 幂等操作可能没有改动行；只检查可见性，不读取整篇正文。
+            if result.rows_affected() == 0 {
+                match sqlx::query_scalar::<_, bool>(&format!(
+                    "SELECT EXISTS(SELECT 1 FROM notes WHERE id = ? AND {VISIBLE})"
+                ))
+                .bind(id)
+                .bind(&p.user_id)
+                .fetch_one(db.pool())
+                .await
+                {
+                    Ok(false) => return not_found("笔记不存在"),
+                    Err(e) => return server_error(format!("检查笔记失败: {e}")),
+                    Ok(true) => (),
+                }
+            }
+            Json(json!({"favorite": body.favorite})).into_response()
+        }
+        Err(e) => server_error(format!("更新收藏失败: {e}")),
+    }
+}
+
+async fn fetch_note(db: &Database, id: i64, p: &Principal) -> Result<Option<NoteRow>, sqlx::Error> {
+    sqlx::query_as::<_, NoteRow>(&format!(
+        "SELECT notes.*, {FAVORITE} AS favorite FROM notes WHERE id = ? AND {VISIBLE}"
+    ))
+    .bind(&p.user_id)
+    .bind(id)
+    .bind(&p.user_id)
+    .fetch_optional(db.pool())
+    .await
+}
+
+fn detail_json(row: NoteRow, p: &Principal) -> Value {
+    let mut value = list_json(&row, p);
+    value["content"] = Value::String(row.content);
+    value
+}
+
+fn list_json(row: &NoteRow, principal: &Principal) -> Value {
+    let permission = NotePermission::from_db(&row.permission);
+    let mine = !row.owner_id.is_empty() && row.owner_id == principal.user_id;
     json!({
-        "id": row.id(),
-        "title": row.title(),
-        "excerpt": row.excerpt(),
-        "content_chars": row.content_chars(),
-        "owner_name": row.owner_name(),
-        "updated_by": row.updated_by(),
+        "id": row.id,
+        "title": row.title,
+        "excerpt": row.content.chars().take(EXCERPT_CHARS as usize).collect::<String>(),
+        "content_chars": row.content_chars.unwrap_or_else(|| row.content.chars().count() as i64),
+        "revision": row.revision, "visibility": row.visibility, "favorite": row.favorite,
+        "tags": serde_json::from_str::<Vec<String>>(&row.tags).unwrap_or_default(),
+        "can_change_permission": can_change_permission(principal, &row.owner_id),
+        "can_change_visibility": mine && personal(principal),
+        "owner_name": row.owner_name,
+        "updated_by": row.updated_by,
         "permission": permission.as_str(),
         "permission_label": permission.label(),
-        "created_at": row.created_at(),
-        "updated_at": row.updated_at(),
+        "created_at": row.created_at,
+        "updated_at": row.updated_at,
         "mine": mine,
-        "can_edit": can_edit(principal, row.owner_id(), permission),
-        "can_delete": can_delete(principal, row.owner_id()),
+        "can_edit": can_edit(principal, &row.owner_id, permission),
+        "can_delete": can_delete(principal, &row.owner_id),
     })
-}
-
-/// `NoteRow` / `NoteListRow` 的公共视图（避免为两种行各写一份 JSON 拼装）
-trait NoteRowLike {
-    fn id(&self) -> i64;
-    fn title(&self) -> &str;
-    fn excerpt(&self) -> String;
-    fn content_chars(&self) -> i64;
-    fn owner_id(&self) -> &str;
-    fn owner_name(&self) -> &str;
-    fn updated_by(&self) -> &str;
-    fn permission(&self) -> &str;
-    fn created_at(&self) -> &str;
-    fn updated_at(&self) -> &str;
-}
-
-impl NoteRowLike for NoteRow {
-    fn id(&self) -> i64 {
-        self.id
-    }
-    fn title(&self) -> &str {
-        &self.title
-    }
-    /// 详情行没有摘要列：按同一长度规则从正文截取，保持两种响应形状一致
-    fn excerpt(&self) -> String {
-        self.content.chars().take(EXCERPT_CHARS as usize).collect()
-    }
-    fn content_chars(&self) -> i64 {
-        self.content.chars().count() as i64
-    }
-    fn owner_id(&self) -> &str {
-        &self.owner_id
-    }
-    fn owner_name(&self) -> &str {
-        &self.owner_name
-    }
-    fn updated_by(&self) -> &str {
-        &self.updated_by
-    }
-    fn permission(&self) -> &str {
-        &self.permission
-    }
-    fn created_at(&self) -> &str {
-        &self.created_at
-    }
-    fn updated_at(&self) -> &str {
-        &self.updated_at
-    }
-}
-
-impl NoteRowLike for NoteListRow {
-    fn id(&self) -> i64 {
-        self.id
-    }
-    fn title(&self) -> &str {
-        &self.title
-    }
-    fn excerpt(&self) -> String {
-        self.excerpt.clone()
-    }
-    fn content_chars(&self) -> i64 {
-        self.content_chars
-    }
-    fn owner_id(&self) -> &str {
-        &self.owner_id
-    }
-    fn owner_name(&self) -> &str {
-        &self.owner_name
-    }
-    fn updated_by(&self) -> &str {
-        &self.updated_by
-    }
-    fn permission(&self) -> &str {
-        &self.permission
-    }
-    fn created_at(&self) -> &str {
-        &self.created_at
-    }
-    fn updated_at(&self) -> &str {
-        &self.updated_at
-    }
 }
 
 /// 归属展示名：受信任子网这类免鉴权主体没有账号，单独给个名字
@@ -769,12 +810,24 @@ mod tests {
 
     #[test]
     fn permission_parse_accepts_aliases_and_rejects_junk() {
-        assert_eq!(NotePermission::parse("readonly"), Some(NotePermission::ReadOnly));
-        assert_eq!(NotePermission::parse("Read-Only"), Some(NotePermission::ReadOnly));
+        assert_eq!(
+            NotePermission::parse("readonly"),
+            Some(NotePermission::ReadOnly)
+        );
+        assert_eq!(
+            NotePermission::parse("Read-Only"),
+            Some(NotePermission::ReadOnly)
+        );
         assert!(NotePermission::parse("随便改").is_none());
-        assert_eq!(NotePermission::parse("creator"), Some(NotePermission::Owner));
+        assert_eq!(
+            NotePermission::parse("creator"),
+            Some(NotePermission::Owner)
+        );
         assert_eq!(NotePermission::parse("everyone"), Some(NotePermission::All));
-        assert_eq!(NotePermission::parse("不可编辑"), Some(NotePermission::ReadOnly));
+        assert_eq!(
+            NotePermission::parse("不可编辑"),
+            Some(NotePermission::ReadOnly)
+        );
     }
 
     #[test]
@@ -814,12 +867,22 @@ mod tests {
         assert_eq!(normalize_title("", ""), DEFAULT_TITLE);
         assert_eq!(normalize_title("  ", "## 第一章\n正文"), "第一章");
         assert_eq!(normalize_title(" 标题 ", "正文"), "标题");
-        assert_eq!(truncate_chars(&"字".repeat(300), MAX_TITLE_CHARS).chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(
+            truncate_chars(&"字".repeat(300), MAX_TITLE_CHARS)
+                .chars()
+                .count(),
+            MAX_TITLE_CHARS
+        );
     }
 
     #[test]
     fn unchanged_fields_do_not_count_as_content_edit() {
         let row = NoteRow {
+            tags: "[]".into(),
+            visibility: "shared".into(),
+            revision: 1,
+            favorite: false,
+            content_chars: None,
             id: 1,
             title: "标题".to_string(),
             content: "正文".to_string(),
@@ -835,7 +898,7 @@ mod tests {
             title: Some("标题".to_string()),
             content: Some("正文".to_string()),
             permission: Some("owner".to_string()),
-            base_updated_at: None,
+            ..Default::default()
         };
         assert!(!payload_touches_content(&payload, &row));
         // 真的动了正文 / 标题才算
@@ -849,6 +912,205 @@ mod tests {
             ..Default::default()
         };
         assert!(payload_touches_content(&payload, &row));
+    }
+
+    async fn request(
+        db: &Arc<Database>,
+        p: &Principal,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(format!("/assist/api/notes{path}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = router()
+            .layer(Extension(db.clone()))
+            .layer(Extension(p.clone()))
+            .oneshot(req)
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn migration_and_private_scope_cover_search_tags_links_and_favorites() {
+        let db = Arc::new(Database::new("sqlite::memory:").await.unwrap());
+        sqlx::query("CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT,
+            owner_id TEXT, owner_name TEXT, updated_by TEXT, permission TEXT, created_at TEXT, updated_at TEXT)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO notes VALUES(1,'旧笔记','旧正文','a','a','a','owner','','')")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.init().await.unwrap();
+        db.init().await.unwrap();
+        let a = principal("a", Role::ViewOnly);
+        let b = principal("b", Role::Admin);
+        let (_, old) = request(&db, &b, "GET", "/1", Value::Null).await;
+        assert_eq!(old["visibility"], "shared");
+        assert_eq!(old["revision"], 1);
+        let (status, note) = request(
+            &db,
+            &a,
+            "POST",
+            "",
+            json!({"visibility":"private", "permission":"readonly",
+            "content":"秘密 [旧笔记](/assist/notes/1)", "tags":[" #研究 ","研究"]}),
+        )
+        .await;
+        assert_eq!(status, 201, "{note}");
+        assert_eq!(note["tags"], json!(["研究"]));
+        assert_eq!(note["can_edit"], false);
+        assert_eq!(note["can_change_permission"], true);
+        for method in ["GET", "PUT", "DELETE"] {
+            assert_eq!(request(&db, &b, method, "/2", json!({})).await.0, 404);
+        }
+        for path in ["?q=秘密", "?tag=研究", "?backlink=1", "?visibility=private"] {
+            let path = path
+                .replace("秘密", "%E7%A7%98%E5%AF%86")
+                .replace("研究", "%E7%A0%94%E7%A9%B6");
+            for (p, count) in [(&a, 1), (&b, 0)] {
+                let (s, list) = request(&db, p, "GET", &path, Value::Null).await;
+                assert_eq!(s, 200, "{list}");
+                assert_eq!(list["total"], count, "{path} {list}");
+                if count == 0 {
+                    assert_eq!(list["tags"], json!([]));
+                }
+            }
+        }
+        let fav = json!({"favorite":true});
+        assert_eq!(
+            request(&db, &b, "PUT", "/2/favorite", fav.clone()).await.0,
+            404
+        );
+        assert_eq!(request(&db, &a, "PUT", "/1/favorite", fav).await.0, 200);
+        for (p, count) in [(&a, 1), (&b, 0)] {
+            let (_, list) = request(&db, p, "GET", "?favorite=1", Value::Null).await;
+            assert_eq!(list["total"], count);
+        }
+        let (_, saved) = request(
+            &db,
+            &a,
+            "PUT",
+            "/2",
+            json!({"base_revision":1, "permission":"owner"}),
+        )
+        .await;
+        assert_eq!(saved["can_edit"], true);
+        assert_eq!(saved["revision"], 2);
+        let local = Principal::local(Role::Admin, true);
+        assert_eq!(
+            request(
+                &db,
+                &local,
+                "POST",
+                "",
+                json!({"title":"私有", "visibility":"private"})
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            request(&db, &local, "PUT", "/1/favorite", json!({"favorite":true}))
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            request(&db, &b, "PUT", "/1", json!({"visibility":"private"}))
+                .await
+                .0,
+            403
+        );
+        request(
+            &db,
+            &a,
+            "PUT",
+            "/1",
+            json!({"content":"[链接](/assist/notes/2)"}),
+        )
+        .await;
+        assert_eq!(
+            request(&db, &b, "GET", "?backlink=2", Value::Null).await.1["total"],
+            0
+        );
+        assert_eq!(
+            request(&db, &a, "GET", "?backlink=2", Value::Null).await.1["total"],
+            1
+        );
+        request(&db, &a, "DELETE", "/1", Value::Null).await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM note_favorites")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn document_mentions_respect_visibility_and_count_each_note_once() {
+        let db = Arc::new(Database::new("sqlite::memory:").await.unwrap());
+        db.init().await.unwrap();
+        let a = principal("a", Role::ViewOnly);
+        let b = principal("b", Role::Admin);
+        for (visibility, content) in [
+            ("shared", "见 OKB#12 和 OKB #12"),
+            ("shared", "OKB#123"),
+            ("private", "秘密 OKB #12"),
+        ] {
+            assert_eq!(
+                request(
+                    &db,
+                    &a,
+                    "POST",
+                    "",
+                    json!({"visibility":visibility, "content":content})
+                )
+                .await
+                .0,
+                201
+            );
+        }
+        for (p, count) in [(&a, 2), (&b, 1)] {
+            let (status, result) = request(&db, p, "GET", "/mentions/12", Value::Null).await;
+            assert_eq!(status, 200);
+            assert_eq!(result["notes"].as_array().unwrap().len(), count);
+            assert_eq!(result.to_string().contains("秘密"), count == 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_one_writer_can_save_a_revision() {
+        let db = Arc::new(Database::new("sqlite::memory:").await.unwrap());
+        db.init().await.unwrap();
+        let a = principal("a", Role::ViewOnly);
+        let b = principal("b", Role::ViewOnly);
+        request(
+            &db,
+            &a,
+            "POST",
+            "",
+            json!({"title":"共同编辑", "permission":"all"}),
+        )
+        .await;
+        let (first, second) = tokio::join!(
+            request(&db, &a, "PUT", "/1", json!({"base_revision":1,"title":"A"})),
+            request(&db, &b, "PUT", "/1", json!({"base_revision":1,"title":"B"}))
+        );
+        assert!(
+            matches!((first.0, second.0), (200, 409) | (409, 200)),
+            "{first:?} {second:?}"
+        );
     }
 
     #[test]

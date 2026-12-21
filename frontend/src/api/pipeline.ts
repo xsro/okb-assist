@@ -96,10 +96,10 @@ export function getDocumentStatus(id: number) {
   )
 }
 
-/** 从网络获取元数据（arXiv DOI 走 arXiv，其余走 Crossref；后台任务） */
-export function fetchNetworkMeta(id: number) {
+/** 不指定来源时自动分流；手动指定后不回退到其他来源。 */
+export function fetchNetworkMeta(id: number, source?: 'crossref' | 'arxiv') {
   return apiPost<{ detail: string; status: string }>(
-    `/assist/api/pipeline/fetch-meta/${id}/`
+    `/assist/api/pipeline/fetch-meta/${id}/`, undefined, { params: { source } }
   )
 }
 

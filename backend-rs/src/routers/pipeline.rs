@@ -1458,6 +1458,26 @@ fn arxiv_id_of(doi: Option<&str>, filename: &str) -> Option<String> {
     arxiv::id_from_filename(filename)
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum NetworkSource {
+    #[default]
+    Auto,
+    Crossref,
+    Arxiv,
+}
+
+impl NetworkSource {
+    fn arxiv_id(self, doi: Option<&str>, filename: &str) -> Option<String> {
+        match self {
+            Self::Auto => arxiv_id_of(doi, filename),
+            Self::Crossref => None,
+            // 手动补全只认已保存的 DOI，不能根据文件名猜测。
+            Self::Arxiv => doi.and_then(arxiv::id_from_doi),
+        }
+    }
+}
+
 /// 网络元数据抓取（覆盖式回填）：arXiv DOI → arXiv Atom 接口，其余 → Crossref。
 ///
 /// 按 DOI 分流是必须的：arXiv 给论文注册的是 **DataCite** DOI（`10.48550/arXiv.*`），
@@ -1474,8 +1494,17 @@ pub(crate) async fn run_network_override(
         None => return false,
     };
 
-    // 1) arXiv 优先
-    if let Some(arxiv_id) = arxiv_id_of(doc.doi.as_deref(), &doc.filename) {
+    fetch_from_source(db, settings, doc, NetworkSource::Auto).await
+}
+
+async fn fetch_from_source(
+    db: Arc<Database>,
+    settings: Arc<Settings>,
+    doc: Document,
+    source: NetworkSource,
+) -> bool {
+    let doc_id = doc.id;
+    if let Some(arxiv_id) = source.arxiv_id(doc.doi.as_deref(), &doc.filename) {
         match ArxivClient::new(None).lookup_by_id(&arxiv_id).await {
             Some(result) => {
                 save_network_record(&settings, doc_id, &result["raw"]);
@@ -1483,14 +1512,20 @@ pub(crate) async fn run_network_override(
                 info!("文档 {} 的网络元数据来自 arXiv（{}）", doc_id, arxiv_id);
                 return true;
             }
+            None if source == NetworkSource::Arxiv => {
+                warn!("文档 {} 从 arXiv 获取 {} 失败", doc_id, arxiv_id);
+                return false;
+            }
             None => warn!(
                 "文档 {} 从 arXiv 获取 {} 失败，改为从 Crossref 获取",
                 doc_id, arxiv_id
             ),
         }
+    } else if source == NetworkSource::Arxiv {
+        return false;
     }
 
-    // 2) Crossref：DOI 最可靠，没有 DOI 时按题名查
+    // Crossref：DOI 最可靠，没有 DOI 时按题名查
     let client = CrossrefClient::new(None, None);
     let result = if let Some(doi) = doc.doi.as_deref().filter(|d| normalize_doi(d).is_some()) {
         client.lookup_by_doi(doi).await
@@ -1505,10 +1540,7 @@ pub(crate) async fn run_network_override(
         None
     };
     let Some(result) = result else {
-        warn!(
-            "文档 {} 的网络元数据获取失败：arXiv / Crossref 都没有返回记录",
-            doc_id
-        );
+        warn!("文档 {} 从 Crossref 获取元数据失败", doc_id);
         return false;
     };
     save_network_record(&settings, doc_id, &result["raw"]);
@@ -2432,23 +2464,33 @@ async fn extract(
     .into_response()
 }
 
-/// POST /assist/api/pipeline/fetch-meta/{id} —— 从网络获取元数据（后台任务）
-///
-/// arXiv 的文献走 arXiv Atom 接口（其 DOI 是 DataCite 注册的，Crossref 查不到），
-/// 抓取失败才回退 Crossref；其它文献直接走 Crossref。
+#[derive(Deserialize)]
+struct NetworkQuery {
+    #[serde(default)]
+    source: NetworkSource,
+}
+
+/// POST /assist/api/pipeline/fetch-meta/{id}?source=auto|crossref|arxiv
+/// 仅自动模式允许跨来源回退。
 async fn fetch_network_meta(
     Extension(role): Extension<auth::Role>,
     Extension(db): Extension<Arc<Database>>,
     Extension(settings): Extension<Arc<Settings>>,
     Path(id): Path<i64>,
+    Query(query): Query<NetworkQuery>,
 ) -> Response {
     if let Err(resp) = auth::assert_role(&role, &["admin"]) {
         return resp;
     }
-    if fetch_doc(&db, id).await.is_none() {
+    let Some(doc) = fetch_doc(&db, id).await else {
         return (StatusCode::NOT_FOUND, Json(json!({"detail": "文献不存在"}))).into_response();
+    };
+    if query.source == NetworkSource::Arxiv
+        && !doc.doi.as_deref().is_some_and(arxiv::is_arxiv_doi)
+    {
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail": "该文献没有有效的 arXiv DOI"}))).into_response();
     }
-    tokio::spawn(run_network_override(db, settings, id));
+    tokio::spawn(fetch_from_source(db, settings, doc, query.source));
     Json(json!({"detail": "网络元数据获取任务已提交", "status": "network"})).into_response()
 }
 
@@ -2841,6 +2883,17 @@ mod extract_method_tests {
 #[cfg(test)]
 mod network_source_tests {
     use super::*;
+
+    #[test]
+    fn manual_network_source_is_strict() {
+        let doi = Some("https://doi.org/10.48550/arXiv.2612.07609v2");
+        let file = "2612.07609v1.pdf";
+        assert_eq!(NetworkSource::Crossref.arxiv_id(doi, file), None);
+        assert_eq!(NetworkSource::Arxiv.arxiv_id(None, file), None);
+        assert_eq!(NetworkSource::Arxiv.arxiv_id(Some("10.1016/example"), file), None);
+        assert_eq!(NetworkSource::Arxiv.arxiv_id(doi, file).as_deref(), Some("2612.07609"));
+        assert_eq!(NetworkSource::Auto.arxiv_id(None, file).as_deref(), Some("2612.07609"));
+    }
 
     #[test]
     fn arxiv_id_prefers_doi_over_filename() {
