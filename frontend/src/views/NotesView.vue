@@ -259,11 +259,12 @@ const conflict = ref(false)
 const previewRef = ref<HTMLElement | null>(null)
 const aceRef = ref<InstanceType<typeof AceEditor> | null>(null)
 
-// 左右侧栏分别记住展开状态，移动端在三个面板之间切换。
-
+// 桌面记住两侧的展开状态；平板最多开一侧，不改写桌面偏好。
 const SIDEBAR_KEY = 'okb_notes_sidebar_open'
 const RIGHT_KEY = 'okb_notes_right_open'
+const TABLET_PANEL_KEY = 'okb_notes_tablet_panel'
 const LINKIFY_KEY = 'okb_notes_okb_links'
+type TabletPanel = 'list' | 'outline' | 'none'
 
 function readBool(key: string, fallback: boolean): boolean {
   try {
@@ -275,20 +276,35 @@ function readBool(key: string, fallback: boolean): boolean {
 }
 
 const sidebarOpen = ref(readBool(SIDEBAR_KEY, true))
-const rightOpen = ref(readBool(RIGHT_KEY, !isTablet.value))
+const rightOpen = ref(readBool(RIGHT_KEY, true))
+function initialTabletPanel(): TabletPanel {
+  try {
+    const saved = localStorage.getItem(TABLET_PANEL_KEY)
+    if (saved === 'list' || saved === 'outline' || saved === 'none') return saved
+  } catch {
+    /* 无法读取偏好时用默认布局 */
+  }
+  // 沿用旧偏好；如果桌面同时开了两侧，优先保留笔记列表。
+  return sidebarOpen.value ? 'list' : readBool(RIGHT_KEY, false) ? 'outline' : 'none'
+}
+const tabletPanel = ref<TabletPanel>(initialTabletPanel())
 const mobileRight = ref(false)
 watch(isMobile, mobile => {
   mobileRight.value = false
   if (mobile) listOpen.value = !selected.value && !creating.value
 })
-const rightVisible = computed(() => isMobile.value ? mobileRight.value : rightOpen.value)
+const rightVisible = computed(() => {
+  if (isMobile.value) return mobileRight.value
+  return isTablet.value ? tabletPanel.value === 'outline' : rightOpen.value
+})
 function toggleRight() {
   if (isMobile.value) {
     mobileRight.value = !mobileRight.value
     listOpen.value = false
+  } else if (isTablet.value) {
+    tabletPanel.value = rightVisible.value ? 'none' : 'outline'
   } else {
     rightOpen.value = !rightOpen.value
-    if (isTablet.value && rightOpen.value) sidebarOpen.value = false
   }
 }
 function filterTag(t: string) {
@@ -314,6 +330,13 @@ watch(rightOpen, (v) => {
     /* 同上 */
   }
 })
+watch(tabletPanel, (v) => {
+  try {
+    localStorage.setItem(TABLET_PANEL_KEY, v)
+  } catch {
+    /* 无法存储时仍保留本次选择 */
+  }
+})
 watch(linkifyEnabled, (v) => {
   try {
     localStorage.setItem(LINKIFY_KEY, v ? '1' : '0')
@@ -322,16 +345,19 @@ watch(linkifyEnabled, (v) => {
   }
 })
 
-/** 侧栏是否可见：桌面端看 `sidebarOpen`，移动端看列表/正文切换 */
-const panelVisible = computed(() => (isMobile.value ? listOpen.value : sidebarOpen.value))
+const panelVisible = computed(() => {
+  if (isMobile.value) return listOpen.value
+  return isTablet.value ? tabletPanel.value === 'list' : sidebarOpen.value
+})
 
 function toggleSidebar() {
   if (isMobile.value) {
     mobileRight.value = false
     listOpen.value = !listOpen.value
+  } else if (isTablet.value) {
+    tabletPanel.value = panelVisible.value ? 'none' : 'list'
   } else {
     sidebarOpen.value = !sidebarOpen.value
-    if (isTablet.value && sidebarOpen.value) rightOpen.value = false
   }
 }
 
@@ -1182,9 +1208,11 @@ onBeforeUnmount(() => {
     margin-top: 10px;
   }
 
+  /* 工具栏和状态栏会占用高度，短屏也给源码与预览各留出可用空间。
+     手机笔记页可纵向滚动，不必把分屏压进一屏。 */
   .nv-editor {
-    height: 62vh;
-    min-height: 320px;
+    flex: none;
+    height: max(480px, 62dvh);
   }
 
   .nv-chip, .nv-outline-item, .nv-select { min-height: 44px; }
