@@ -21,16 +21,16 @@
         placeholder="搜索弹窗消息..."
       />
       <span class="log-count">
-        显示 {{ visibleLogs.length }} 条<span v-if="logs.length !== visibleLogs.length"> / 共 {{ logs.length }} 条</span>
+        显示 {{ visibleLogs.length }} 条<span v-if="store.logs.length !== visibleLogs.length"> / 共 {{ store.logs.length }} 条</span>
         （最多保留最近 {{ FRONTEND_LOGS_MAX }} 条）
       </span>
-      <button class="btn btn-outline" @click="clearAll" :disabled="logs.length === 0">
+      <button class="btn btn-outline" @click="clearAll" :disabled="store.logs.length === 0">
         🗑 清空
       </button>
     </div>
 
     <div class="log-list">
-      <div v-if="logs.length === 0" class="log-empty">
+      <div v-if="store.logs.length === 0" class="log-empty">
         暂无前端日志（页面弹出消息时会自动记录在这里）
       </div>
       <div v-else-if="visibleLogs.length === 0" class="log-empty">
