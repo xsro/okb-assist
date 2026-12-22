@@ -1025,7 +1025,8 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `AppNav.vue` | 桌面端水平导航 |
 | `MobileMenu.vue` | 移动端侧滑菜单 |
 | `StatusBadge.vue` | 文件事实徽章：**主文字直接显示实际存在的文件类型**（`pdf\|md\|zip` / `pdf\|md` / `无文件` / `未知`），PDF 健康有问题时内嵌标注（`pdf(bad)` 损坏 / `pdf(warn)` 警告，如 `pdf(bad)\|md`），另附「解析中 42%」「未同步」「⚠」等小标；也支持直接传 `status` 给流水线任务状态用 |
-| `Toast.vue` | 消息提示 |
+| `Toast.vue` | 全局消息弹窗：同一时刻只显示一个（新消息覆盖旧弹窗并重置倒计时），点击跳转 `/assist/logs/frontend`；所有弹窗消息记入前端日志（仅 localStorage） |
+| `LogsTabs.vue` | 日志页页签：后端日志（`/assist/logs/backend`，admin）/ 前端日志（`/assist/logs/frontend`，所有登录用户） |
 | `ConfirmDialog.vue` | 确认对话框 |
 | `TokenModal.vue` | 账号面板（当前用户/角色、凭证来源、「退出登录」、跳转账户页）。**不提供页内切换账号** —— 切换走「退出登录 → 登录页选择账号」 |
 | `views/UsersView.vue` | 用户管理（表格/待审核/令牌/注册策略），既可作为独立页面也可 `embedded` 嵌入配置页 tab |
@@ -1073,7 +1074,9 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `/assist/tools` | —（重定向） | 旧工具页地址 → `/assist/tool/<tool>`（`?tab=<tool>` 映射到对应工具，无/非法则 `grep`，并清空 query） | 全部 |
 | `/assist/mcp-setup` | —（重定向） | 旧路径，重定向到 `/assist/tool/mcp` | 全部 |
 | `/assist/chat` | —（重定向） | 旧路径，重定向到 `/assist/tool/chat`（问答已并入工具页） | 全部 |
-| `/assist/logs` | `LogViewer.vue` | 日志查看 | admin |
+| `/assist/logs` | —（重定向） | 默认转到 `/assist/logs/backend`；非管理员在守卫里转到 `/assist/logs/frontend` | 全部（登录） |
+| `/assist/logs/backend` | `LogViewer.vue` | 后端日志（轮询进程内环形缓冲） | admin |
+| `/assist/logs/frontend` | `FrontendLogView.vue` | 前端日志：所有弹窗消息的历史记录（只存浏览器 localStorage `okb_frontend_logs`，最多 500 条，不上传后端） | 全部（登录） |
 
 ### 用户文档页（`views/DocsView.vue` + `docs/userDocs.ts`）
 
@@ -1129,7 +1132,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 - `useResponsive()`（`src/composables/useResponsive.ts`）：响应式断点检测（`isMobile` / `isDesktop` / `isTablet` / `isSmallMobile`）
 - `usePagination()`（`src/composables/usePagination.ts`）：分页加载封装（`items` / `loading` / `page` / `total` / `load`）
 - `useDebounce()`（`src/composables/useDebounce.ts`）：防抖工具
-- Pinia stores：`pipeline.ts`（任务状态）、`toast.ts`（消息队列）、`token.ts`（**认证状态**：会话 token + 当前用户 + 角色/权限位，导出 `useTokenStore`，别名 `useAuthStore`）、`error.ts`（错误记录）
+- Pinia stores：`pipeline.ts`（任务状态）、`toast.ts`（当前唯一弹窗 + 前端日志历史，持久化到 localStorage）、`token.ts`（**认证状态**：会话 token + 当前用户 + 角色/权限位，导出 `useTokenStore`，别名 `useAuthStore`）、`error.ts`（错误记录）
 
 ### API 层
 `src/api/` 通过 `axios` 请求后端：

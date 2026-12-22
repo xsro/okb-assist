@@ -5,7 +5,7 @@
       :key="item.path"
       :to="item.path"
       active-class="router-link-active"
-      :class="{ 'router-link-active': isToolActive(item.path) }"
+      :class="{ 'router-link-active': isToolActive(item.path) || isLogsActive(item.path) }"
     >
       {{ item.label }}
     </router-link>
@@ -28,10 +28,14 @@ function isToolActive(path: string): boolean {
   return path === '/assist/tool/grep' && route.path.startsWith('/assist/tool')
 }
 
+/** 日志页有两个子路径（backend / frontend），入口统一指向 /assist/logs，按前缀高亮 */
+function isLogsActive(path: string): boolean {
+  return path === '/assist/logs' && route.path.startsWith('/assist/logs')
+}
+
 const adminOnlyPaths = [
   '/assist/admin',
   '/assist/config',
-  '/assist/logs',
   '/assist/drive/admin'
 ]
 

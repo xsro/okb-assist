@@ -167,10 +167,21 @@ const routes = [
     meta: { title: '向量库管理', requiresAdmin: true }
   },
   {
+    // 日志页拆成两个子页面：后端日志（管理员）/ 前端日志（所有登录用户，内容仅存浏览器本地）
     path: '/assist/logs',
-    name: 'logs',
+    redirect: { name: 'logsBackend' }
+  },
+  {
+    path: '/assist/logs/backend',
+    name: 'logsBackend',
     component: () => import('@/views/LogViewer.vue'),
-    meta: { title: '日志', requiresAdmin: true }
+    meta: { title: '后端日志', requiresAdmin: true }
+  },
+  {
+    path: '/assist/logs/frontend',
+    name: 'logsFrontend',
+    component: () => import('@/views/FrontendLogView.vue'),
+    meta: { title: '前端日志' }
   }
 ]
 
@@ -207,8 +218,12 @@ router.beforeEach(async (to, _from, next) => {
     return
   }
 
-  // requiresAdmin: 仅 admin 可访问
+  // requiresAdmin: 仅 admin 可访问；非管理员访问后端日志时转到前端日志页
   if (to.meta.requiresAdmin && store.role !== 'admin') {
+    if (to.name === 'logsBackend') {
+      next({ name: 'logsFrontend' })
+      return
+    }
     next('/assist')
     return
   }

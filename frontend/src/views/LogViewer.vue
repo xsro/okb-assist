@@ -1,7 +1,8 @@
 <template>
   <div class="log-viewer">
+    <LogsTabs />
     <div class="log-header">
-      <h2>日志查看</h2>
+      <h2>后端日志</h2>
       <div class="version-info" v-if="versionInfo">
         <span class="version-badge">{{ versionInfo.name }} v{{ versionInfo.version }}</span>
         <span class="version-detail">{{ versionInfo.build_profile }} · {{ versionInfo.rustc }}</span>
@@ -153,6 +154,7 @@
 
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted, nextTick } from 'vue'
+import LogsTabs from '@/components/LogsTabs.vue'
 import { getLogs, LOG_LEVELS } from '@/api/admin'
 import { useRequireToken } from '@/composables/useRequireToken'
 import { apiGet } from '@/api/client'

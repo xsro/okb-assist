@@ -12,7 +12,7 @@
           :to="item.path"
           class="mobile-menu-item"
           active-class="router-link-active"
-          :class="{ 'router-link-active': isToolActive(item.path) }"
+          :class="{ 'router-link-active': isToolActive(item.path) || isLogsActive(item.path) }"
           @click="closeMenu"
         >
           {{ item.label }}
@@ -52,6 +52,11 @@ function isToolActive(path: string): boolean {
   return path === '/assist/tool/grep' && route.path.startsWith('/assist/tool')
 }
 
+/** 日志页有两个子路径（backend / frontend），入口统一指向 /assist/logs，按前缀高亮 */
+function isLogsActive(path: string): boolean {
+  return path === '/assist/logs' && route.path.startsWith('/assist/logs')
+}
+
 const closeMenu = inject('closeMobileMenu') as (() => void) | undefined
 
 const adminOnlyPaths = [
@@ -59,7 +64,6 @@ const adminOnlyPaths = [
   '/assist/config',
   '/assist/duplicates',
   '/assist/point',
-  '/assist/logs',
   '/assist/drive/admin'
 ]
 
