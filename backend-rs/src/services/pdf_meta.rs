@@ -63,32 +63,194 @@ pub async fn extract_pdf_metadata_from_path_async(
     .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()))
 }
 
-// ── DOI（仅 Info 字典） ──────────────────────────────────
+// ── DOI（Info 字典 + XMP，不抽正文） ────────────────────
 
-/// 只从 PDF 的 **Info 字典** 里找 DOI，不抽任何正文（`extract_meta=light` 的唯一信息源）。
+/// 只从 PDF 的 **Info 字典与 XMP 元数据** 里找 DOI，不抽任何正文
+/// （`extract_meta=light` 的唯一信息源）。
 ///
-/// 期刊/学位论文 PDF 常把 DOI 放在自定义 Info 键里（`/doi`、`/DOI`、`/Subject`、`/Keywords` …），
-/// 这些键在 `mutool show trailer.Info` 的输出、以及 mupdf 的 `/Info` 字典里都能拿到，
-/// 且只需要一次结构读取 —— 比启发式抽取便宜得多（后者 `mutool draw -F text` 会把整份正文过一遍）。
-pub fn doi_from_info_dict(path: &Path) -> Option<String> {
-    let text = match crate::services::pdf_engine::active() {
+/// - Info 字典：期刊/学位论文 PDF 常把 DOI 放在自定义键里（`/doi`、`/DOI`、`/Subject`、`/Keywords` …），
+///   `mutool show trailer.Info` 与 mupdf 的 `/Info` 字典都能拿到；
+/// - XMP：现代出版商（Elsevier 等）经常**完全不写 Info 字典**，只把 `prism:doi` / `pdfx:doi` /
+///   `crossmark:DOI` / `dc:identifier` / `dc:description` 放在 XMP 里（12962 那篇就是）。
+///
+/// 两处都只需要结构读取 —— 比启发式抽取便宜得多（后者 `mutool draw -F text` 会把整份正文过一遍）。
+pub fn doi_from_pdf_metadata(path: &Path) -> Option<String> {
+    let info_text = match crate::services::pdf_engine::active() {
         #[cfg(feature = "mupdf")]
         crate::services::pdf_engine::PdfEngine::Mupdf => info_dict_text_mupdf(path),
         _ => mutool_show(path, &["trailer.Info"]),
-    }?;
-    // 先按 DOI 文本扫；arXiv 的 PDF 只给 `/arXivID`（`https://arxiv.org/abs/xxxx`）时按 id 推出 DOI
-    scan_doi(&text).or_else(|| {
-        crate::services::arxiv::id_from_text(&text)
+    };
+    if let Some(text) = info_text {
+        if let Some(doi) = doi_from_metadata_text(&text) {
+            return Some(doi);
+        }
+    }
+    xmp_text(path).and_then(|xmp| doi_from_xmp(&xmp))
+}
+
+/// `doi_from_pdf_metadata` 的异步版（在阻塞线程池里读文件）
+pub async fn doi_from_pdf_metadata_async(path: String) -> Option<String> {
+    tokio::task::spawn_blocking(move || doi_from_pdf_metadata(Path::new(&path)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// 从任意元数据文本里认 DOI：先按 DOI 文本扫；arXiv 的 PDF 只给 `/arXivID`
+/// （`https://arxiv.org/abs/xxxx`）时按 id 推出 `10.48550/arXiv.*`。
+fn doi_from_metadata_text(text: &str) -> Option<String> {
+    scan_doi(text).or_else(|| {
+        crate::services::arxiv::id_from_text(text)
             .and_then(|id| crate::services::arxiv::doi_of(&id))
     })
 }
 
-/// `doi_from_info_dict` 的异步版（在阻塞线程池里读文件）
-pub async fn doi_from_info_dict_async(path: String) -> Option<String> {
-    tokio::task::spawn_blocking(move || doi_from_info_dict(Path::new(&path)))
-        .await
-        .ok()
-        .flatten()
+/// 取 PDF 的 XMP 元数据文本（不抽正文）。
+fn xmp_text(path: &Path) -> Option<String> {
+    match crate::services::pdf_engine::active() {
+        #[cfg(feature = "mupdf")]
+        crate::services::pdf_engine::PdfEngine::Mupdf => raw_xmp_text(path),
+        _ => mutool_xmp_text(path).or_else(|| raw_xmp_text(path)),
+    }
+}
+
+/// mutool 路径：`trailer/Root/Metadata` 是 XMP 流（mutool 会解码 Flate 压缩），
+/// 输出同时含对象字典与流内容。
+fn mutool_xmp_text(path: &Path) -> Option<String> {
+    let text = mutool_show(path, &["trailer/Root/Metadata"])?;
+    if text.contains("xmpmeta") || text.contains("rdf:RDF") {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+/// 兜底：从原始字节流里流式找未压缩的 XMP 包（mupdf 引擎或 mutool 没读出时用）。
+///
+/// 不整份读入内存：按 64KB 分块扫，找到 `<x:xmpmeta` / `<rdf:RDF` 后收集到闭合标签，
+/// 上限 512KB。
+fn raw_xmp_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    const CHUNK: usize = 64 * 1024;
+    const MAX_XMP: usize = 512 * 1024;
+    const OVERLAP: usize = 32;
+    let starts: [&[u8]; 2] = [b"<x:xmpmeta", b"<rdf:RDF"];
+    let ends: [&[u8]; 2] = [b"</x:xmpmeta>", b"</rdf:RDF>"];
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut collecting = false;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let mut chunk = vec![0u8; CHUNK];
+        let n = reader.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&chunk[..n]);
+
+        if collecting {
+            out.extend_from_slice(&pending);
+            pending.clear();
+            if let Some(end_pos) = ends
+                .iter()
+                .filter_map(|e| find_bytes(&out, e).map(|p| p + e.len()))
+                .min()
+            {
+                out.truncate(end_pos);
+                return Some(String::from_utf8_lossy(&out).to_string());
+            }
+            if out.len() > MAX_XMP {
+                return None;
+            }
+        } else if let Some((pos, _marker)) = starts
+            .iter()
+            .filter_map(|s| find_bytes(&pending, s).map(|p| (p, *s)))
+            .min_by_key(|(p, _)| *p)
+        {
+            out.clear();
+            out.extend_from_slice(&pending[pos..]);
+            pending.clear();
+            collecting = true;
+            if let Some(end_pos) = ends
+                .iter()
+                .filter_map(|e| find_bytes(&out, e).map(|p| p + e.len()))
+                .min()
+            {
+                out.truncate(end_pos);
+                return Some(String::from_utf8_lossy(&out).to_string());
+            }
+        } else if pending.len() > OVERLAP {
+            let keep_from = pending.len() - OVERLAP;
+            pending.drain(..keep_from);
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// 从 XMP XML 里取 DOI：优先显式字段（任意命名空间的 `doi` / `identifier` /
+/// `description` / `url`，元素与属性两种写法都认），最后才在整段 XMP 里兜底扫一遍。
+fn doi_from_xmp(xmp: &str) -> Option<String> {
+    for wanted in ["doi", "identifier", "description", "url"] {
+        for value in xmp_values_for_local(xmp, wanted) {
+            let value = unescape_xml(&value);
+            if let Some(doi) = doi_from_metadata_text(&value) {
+                return Some(doi);
+            }
+        }
+    }
+    doi_from_metadata_text(xmp)
+}
+
+/// 提取 XMP 里指定本地名的元素值与属性值（命名空间前缀任意，大小写不敏感）。
+fn xmp_values_for_local(xml: &str, local: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // 元素形式：<prism:doi>10.…</prism:doi>（值里可能嵌套 <rdf:li>，里面照样能扫出 DOI）
+    let elem_pat = format!(
+        r"(?is)<(?:[A-Za-z0-9_.-]+:)?{local}\b[^>]*>(.*?)</(?:[A-Za-z0-9_.-]+:)?{local}\s*>"
+    );
+    if let Ok(re) = regex::Regex::new(&elem_pat) {
+        for caps in re.captures_iter(xml) {
+            if let Some(v) = caps.get(1) {
+                out.push(v.as_str().to_string());
+            }
+        }
+    }
+    // 属性形式：prism:doi="10.…"（单引号也认；前面必须是空白/</^，避免命中 `xdoi=`）
+    let attr_pat = format!(
+        r#"(?i)(?:^|[\s<])(?:[A-Za-z0-9_.-]+:)?{local}\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+    );
+    if let Ok(re) = regex::Regex::new(&attr_pat) {
+        for caps in re.captures_iter(xml) {
+            let v = caps.get(1).or_else(|| caps.get(2));
+            if let Some(v) = v {
+                out.push(v.as_str().to_string());
+            }
+        }
+    }
+    out
+}
+
+/// 启发式没有从正文找到 DOI 时，用 XMP 里的 DOI 兜底。
+fn fill_xmp_doi(path: &Path, result: &mut serde_json::Map<String, Value>) {
+    if result.contains_key("doi") {
+        return;
+    }
+    if let Some(xmp) = xmp_text(path) {
+        if let Some(doi) = doi_from_xmp(&xmp) {
+            tracing::debug!("从 XMP 元数据取到 DOI: {}", doi);
+            result.insert("doi".to_string(), Value::String(doi));
+        }
+    }
 }
 
 /// arXiv PDF 的 DOI 兜底：arXiv 给每篇论文注册 DataCite DOI（`10.48550/arXiv.<id>`），
@@ -187,6 +349,7 @@ fn extract_pdf_metadata_from_path_mupdf(
     if let Some(info) = info.as_ref() {
         fill_from_info_dict(info, filename, &mut result);
     }
+    fill_xmp_doi(path, &mut result);
     fill_arxiv_doi(filename, &plain, &mut result);
 
     serde_json::Value::Object(result)
@@ -215,6 +378,7 @@ fn extract_pdf_metadata_from_path_mutool(
     if let Some(info) = info.as_ref() {
         fill_from_info_dict(info, filename, &mut result);
     }
+    fill_xmp_doi(path, &mut result);
     fill_arxiv_doi(filename, &plain, &mut result);
 
     serde_json::Value::Object(result)
@@ -322,6 +486,7 @@ fn extract_pdf_report_from_path_mupdf(
     if let Some(parsed) = info_dict_from_entries(&heuristic_entries) {
         fill_from_info_dict(&parsed, filename, &mut heuristic);
     }
+    fill_xmp_doi(path, &mut heuristic);
     fill_arxiv_doi(filename, &plain, &mut heuristic);
     report.insert("heuristics".to_string(), serde_json::Value::Object(heuristic));
 
@@ -362,6 +527,7 @@ fn extract_pdf_report_from_path_mutool(
     if let Some(parsed) = info_dict_from_entries(&entries) {
         fill_from_info_dict(&parsed, filename, &mut heuristic);
     }
+    fill_xmp_doi(path, &mut heuristic);
     fill_arxiv_doi(filename, &plain, &mut heuristic);
     report.insert("heuristics".to_string(), serde_json::Value::Object(heuristic));
 
@@ -2865,7 +3031,10 @@ fn apply_labels(rows: &[TextLine], map: &mut serde_json::Map<String, Value>) {
 
 /// 截掉参考文献部分：参考文献里的 DOI / 年份很容易被误当成文献自己的
 pub(crate) fn head_before_references(text: &str) -> &str {
-    match re(&RE_REFERENCE_HEAD, r"(?mi)^\s*(?:参\s*考\s*文\s*献|references\b)").find(text) {
+    // 必须是独立成行的章节标题（`References` / `参考文献`，允许冒号），
+    // 不能 `references\b` 把正文断行成 `references.` 的普通句子当成标题
+    // （那样会把第 1 页后面的 DOI 页脚整段截掉）。
+    match re(&RE_REFERENCE_HEAD, r"(?mi)^\s*(?:参\s*考\s*文\s*献|references)\s*[:：]?\s*$").find(text) {
         Some(m) => &text[..m.start()],
         None => text,
     }
@@ -3233,5 +3402,36 @@ http://dx.doi.org/10.1016/j.automatica.2016.11.006\n0005-1098/© 2016 Elsevier L
         );
     }
 
+    #[test]
+    fn xmp_doi_prefers_explicit_fields_and_reads_attributes() {
+        // Elsevier 风格：现代出版商不写 Info 字典，DOI 只在 XMP 里
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF>
+<rdf:Description xmlns:prism="http://prismstandard.org/namespaces/basic/3.0/"
+  xmlns:dc="http://purl.org/dc/elements/1.1/" prism:doi="10.1016/j.automatica.2026.113358">
+  <dc:description>Automatica, 196 (2027) 113358. doi:10.1016/j.automatica.2026.113358</dc:description>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        assert_eq!(
+            doi_from_xmp(xmp).as_deref(),
+            Some("10.1016/j.automatica.2026.113358")
+        );
+        // 元素形式 + 任意命名空间前缀
+        let xmp = "<rdf:RDF><pdfx:doi>10.1109/TRO.2024.1234567</pdfx:doi></rdf:RDF>";
+        assert_eq!(doi_from_xmp(xmp).as_deref(), Some("10.1109/TRO.2024.1234567"));
+        // dc:identifier 里带 doi: 前缀
+        let xmp = "<rdf:RDF><dc:identifier>doi:10.1360/SST-2023-0410</dc:identifier></rdf:RDF>";
+        assert_eq!(doi_from_xmp(xmp).as_deref(), Some("10.1360/SST-2023-0410"));
+        // 没有 DOI 的 XMP 不胡猜
+        assert_eq!(doi_from_xmp("<rdf:RDF><dc:title>No DOI here</dc:title></rdf:RDF>"), None);
+    }
+
+    #[test]
+    fn reference_heading_does_not_truncate_on_prose_word() {
+        // 正文断行后的 `references.` 不是 References 章节，不能把第 1 页的 DOI 页脚截掉
+        let text = "Automatica 196 (2027) 113358\n... and related\nreferences.\n\nhttps://doi.org/10.1016/j.automatica.2026.113358\n";
+        assert!(head_before_references(text).contains("10.1016/j.automatica.2026.113358"));
+        // 真正的章节标题仍然截断
+        let text = "body\nReferences\nhttps://doi.org/10.1016/j.automatica.2026.113358\n1. Other\n";
+        assert!(!head_before_references(text).contains("10.1016/j.automatica.2026.113358"));
+    }
 }
 

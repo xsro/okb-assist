@@ -1450,9 +1450,9 @@ async fn insert_document(db: &Database, doc: &Document) -> Result<i64, String> {
 
 /// 上传时的元数据抽取模式（表单字段 `extract_meta`）
 ///
-/// - `full`（默认）：先读 PDF **Info 字典** 拿 DOI → Crossref 回填；Info 里没有 DOI 时
-///   退化为启发式抽取（`services::pdf_meta`，题名/作者/年份/刊名/摘要/关键词 + 从正文里捞 DOI）。
-/// - `light`：只读 PDF **Info 字典** 拿 DOI → Crossref 回填，不抽正文。
+/// - `full`（默认）：先读 PDF **Info 字典 + XMP 元数据** 拿 DOI → Crossref 回填；
+///   两处都没有 DOI 时退化为启发式抽取（`services::pdf_meta`，题名/作者/年份/刊名/摘要/关键词 + 从正文里捞 DOI）。
+/// - `light`：只读 PDF **Info 字典 + XMP 元数据** 拿 DOI → Crossref 回填，不抽正文。
 /// - `false`：完全跳过抽取（记录只有文件名 / 哈希 / 调用方显式传入的 DOI）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExtractMode {
@@ -1596,16 +1596,17 @@ async fn upload_document(
         return (StatusCode::BAD_REQUEST, Json(json!({"detail": "文件为空"}))).into_response();
     }
 
-    // ── DOI 解析（显式字段优先，其次 PDF Info 字典）────────────────────
-    // Info 字典只需一次结构读取（`mutool show trailer.Info` / mupdf 的 `/Info`），
+    // ── DOI 解析（显式字段优先，其次 PDF 的 Info 字典与 XMP 元数据）──
+    // 两处都只需结构读取（`mutool show trailer.Info` / `trailer/Root/Metadata`，
+    // mupdf 对应 `/Info` 与 XMP 包），不抽正文；现代出版商常只写 XMP、不写 `/Info`。
     // light / full 两种模式都先走这一步；`extract_meta=false` 完全不读 PDF。
     if doi_field.is_none() && extract_meta != ExtractMode::Off {
-        if let Some(doi) = crate::services::pdf_meta::doi_from_info_dict_async(
+        if let Some(doi) = crate::services::pdf_meta::doi_from_pdf_metadata_async(
             temp_upload.path().to_string_lossy().to_string(),
         )
         .await
         {
-            tracing::info!("从 PDF Info 字典取到 DOI: {}", doi);
+            tracing::info!("从 PDF Info 字典 / XMP 元数据取到 DOI: {}", doi);
             doi_field = Some(doi);
         }
     }
@@ -1623,7 +1624,7 @@ async fn upload_document(
     // ── 去重 ────────────────────────────────────────────────────────────
     // 1. 哈希去重：只查 `file_hash` 索引，完全不碰 PDF 内容（原来的实现先抽元数据再比对，
     //    重复上传时要白白拆一次 PDF）；
-    // 2. DOI 去重：用显式字段或 Info 字典里的 DOI；`full` 模式且 Info 字典没有 DOI 时
+    // 2. DOI 去重：用显式字段或 Info 字典 / XMP 里的 DOI；`full` 模式且两者都没有 DOI 时
     //    退化为启发式抽取（顺带从正文里搜出 DOI）再比对。
     // 命中重复时临时文件由 `TempUpload` 的 Drop 自动删除。
     let mut dup: Option<(Document, &'static str)> = None;
@@ -1633,7 +1634,7 @@ async fn upload_document(
         if let Some(existing) = find_doc_by_hash(&db, &file_hash).await {
             dup = Some((existing, "hash"));
         } else {
-            // Info 字典没有 DOI + full 模式：启发式抽取（题名/作者/年份/DOI…）
+            // Info 字典 / XMP 都没有 DOI + full 模式：启发式抽取（题名/作者/年份/DOI…）
             if doi_field.is_none() && extract_meta == ExtractMode::Full {
                 let meta = extract_pdf_metadata_from_path_async(
                     temp_upload.path().to_string_lossy().to_string(),
@@ -1811,14 +1812,16 @@ async fn upload_document(
         }
     }
 
-    // PDF 元数据（后台线程读临时文件，不占用请求内存）：只有 `full` 模式抽正文；
-    // `light` 只读 Info 字典（DOI 已在上一步拿到）、`false` 完全跳过。
-    // 去重阶段若已抽过（Info 字典没有 DOI 的 full 分支）就直接复用，避免同一份 PDF 拆两遍。
+    // PDF 元数据（后台线程读临时文件，不占用请求内存）：
+    // - 已经从前端 / Info 字典 / XMP 拿到 DOI（`doi_field` 非空）时不在同步阶段抽正文，
+    //   直接交给后台 Crossref 补全（失败时 `run_crossref_or_heuristic` 会自动回退启发式）；
+    // - Info/XMP 都没有 DOI 的 `full` 模式才在这里启发式抽取（去重阶段若已抽过就直接复用）；
+    // - `light` 只读 Info 字典 / XMP（DOI 已在上一步拿到）、`false` 完全跳过。
     // `heuristic_ran` 决定上传完成后 Crossref 查不到时还要不要回退到启发式抽取（已经抽过就不重复）。
     let heuristic_ran = meta_cache.is_some();
     let meta = match meta_cache {
         Some(m) => m,
-        None if extract_meta == ExtractMode::Full => {
+        None if extract_meta == ExtractMode::Full && doi_field.is_none() => {
             extract_pdf_metadata_from_path_async(
                 temp_upload.path().to_string_lossy().to_string(),
                 Some(filename.clone()),
@@ -1876,7 +1879,7 @@ async fn upload_document(
     // 写时同步：更新文件大小到数据库
     sync_doc_file_sizes(&db, &settings, doc_id).await;
 
-    // 有 DOI（显式字段 / Info 字典 / full 模式从正文搜到的）就后台跑 Crossref 回填权威元数据；
+    // 有 DOI（显式字段 / Info 字典或 XMP / full 模式从正文搜到的）就后台跑 Crossref 回填权威元数据；
     // `full` 模式下 Crossref 查不到时回退为 PDF 启发式抽取（`light` 不回退）。
     // `extract_meta=false` 完全不做抽取，也就没有回填。
     if extract_meta != ExtractMode::Off && doc.doi.is_some() {
