@@ -112,6 +112,8 @@ export interface WosCondition {
   value: string
   /** 是否被 NOT 取反 */
   negated: boolean
+  /** 与前一个条件之间的布尔连接（第一个条件恒为 AND） */
+  connector: 'AND' | 'OR'
 }
 
 export interface WosError {
@@ -126,6 +128,8 @@ export interface WosParseResult {
   conditions: WosCondition[]
   sortBy?: string
   sortOrder?: 'asc' | 'desc'
+  /** 是否不含括号分组（可被平面条件行完整还原；含括号时平面重写可能改变语义） */
+  flat: boolean
 }
 
 // ── 分词 ────────────────────────────────────────────────
@@ -252,6 +256,8 @@ class Parser {
   private source: string
   private i = 0
   private ctx: WosField | null = null
+  /** 当前操作数前的布尔连接（由 parseOr / parseAnd 维护） */
+  private connector: 'AND' | 'OR' = 'AND'
   conditions: WosCondition[] = []
   sortBy?: string
   sortOrder?: 'asc' | 'desc'
@@ -285,6 +291,7 @@ class Parser {
     while (this.peek()?.t === 'or') {
       const sp = this.next() as Token
       if (!this.canStartOperand()) return { message: '`OR` 后面缺少条件', position: sp.pos }
+      this.connector = 'OR'
       err = this.parseAnd()
       if (err) return err
     }
@@ -292,18 +299,24 @@ class Parser {
   }
 
   private parseAnd(): WosError | undefined {
+    let first = true
     while (this.peek()) {
       const t = this.peek() as Token
       if (t.t === 'rparen' || t.t === 'or') return undefined
       if (t.t === 'and') {
         this.next()
         if (!this.canStartOperand()) return { message: '`AND` 后面缺少条件', position: t.pos }
+        this.connector = 'AND'
         const err = this.parseUnary(false)
         if (err) return err
+        first = false
         continue
       }
+      // 相邻条件默认 AND；第一个操作数沿用调用方设置的连接（根节点 / 括号组 / OR 之后）
+      if (!first) this.connector = 'AND'
       const err = this.parseUnary(false)
       if (err) return err
+      first = false
     }
     return undefined
   }
@@ -421,11 +434,11 @@ class Parser {
   private pushLeaf(value: string, negated: boolean, pos: number): WosError | undefined {
     const field = this.ctx
     if (!field) {
-      this.conditions.push({ tag: 'ALL', label: '全文', value, negated })
+      this.conditions.push({ tag: 'ALL', label: '全文', value, negated, connector: this.connector })
       return undefined
     }
     if (field.kind === 'text') {
-      this.conditions.push({ tag: field.tag, label: field.label, value, negated })
+      this.conditions.push({ tag: field.tag, label: field.label, value, negated, connector: this.connector })
       return undefined
     }
     return this.validateAndPush(field, value, negated, pos)
@@ -467,7 +480,7 @@ class Parser {
       }
     }
 
-    this.conditions.push({ tag: field.tag, label: field.label, value: v, negated })
+    this.conditions.push({ tag: field.tag, label: field.label, value: v, negated, connector: this.connector })
     return undefined
   }
 }
@@ -501,10 +514,13 @@ function parseNumeric(raw: string): boolean {
 /** 解析检索式：给出生效条件 + 语法错误（与服务端同一套规则） */
 export function parseWosQuery(input: string): WosParseResult {
   const trimmed = (input || '').trim()
-  if (!trimmed) return { ok: true, conditions: [] }
+  if (!trimmed) return { ok: true, conditions: [], flat: true }
 
   const { tokens, error } = lex(trimmed)
-  if (error) return { ok: false, error, conditions: [] }
+  if (error) return { ok: false, error, conditions: [], flat: false }
+
+  // 平面条件行无法表达括号分组（`A AND (B OR C)` ≠ `A AND B OR C`），含括号就标记非平面
+  const flat = !tokens.some((t) => t.t === 'lparen' || t.t === 'rparen')
 
   const parser = new Parser(tokens, trimmed)
   const err = parser.parse()
@@ -514,14 +530,16 @@ export function parseWosQuery(input: string): WosParseResult {
       error: { message: err.message, position: err.position },
       conditions: parser.conditions,
       sortBy: parser.sortBy,
-      sortOrder: parser.sortOrder
+      sortOrder: parser.sortOrder,
+      flat
     }
   }
   return {
     ok: true,
     conditions: parser.conditions,
     sortBy: parser.sortBy,
-    sortOrder: parser.sortOrder
+    sortOrder: parser.sortOrder,
+    flat
   }
 }
 
