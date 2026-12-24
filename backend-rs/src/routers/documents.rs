@@ -86,15 +86,7 @@ pub fn get_or_create_alias(doc_id: i64, year: Option<i64>, title: Option<&str>, 
 
     // 生成新别名
     let y = year.map(|v| v.to_string()).unwrap_or_else(|| "unknown".to_string());
-    // short_title：用 _ 替代空格，最大 20 字符
-    let t: String = title
-        .map(|t| {
-            t.chars()
-                .take(60)
-                .collect::<String>()
-                .replace(' ', "_")
-        })
-        .unwrap_or_else(|| "untitled".to_string());
+    let t = sanitize_alias_title(title);
     let rand_str: String = {
         use rand::Rng;
         let mut rng = rand::thread_rng();
@@ -107,6 +99,26 @@ pub fn get_or_create_alias(doc_id: i64, year: Option<i64>, title: Option<&str>, 
         .unwrap_or_else(|| Utc::now())
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     (alias, expires_iso)
+}
+
+/// 把标题变成可嵌进 URL 路径段的别名片段：取前 60 字符，空格与路径/URL 特殊字符换成 `_`
+///
+/// 不处理的话，标题里带 `/`（如「无人机/无人艇…」）的别名 `/assist/file/2025_无人机/无人艇…_abc123.pdf`
+/// 会被拆成多段路径，`/assist/file/:filename` 的单段路由匹配不上 → 详情页「查看 PDF」得到 404。
+fn sanitize_alias_title(title: Option<&str>) -> String {
+    title
+        .map(|t| {
+            t.chars()
+                .take(60)
+                .map(|c| match c {
+                    '/' | '\\' | '?' | '#' | '%' | '&' | '+' | ' ' => '_',
+                    c if c.is_control() => '_',
+                    c => c,
+                })
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "untitled".to_string())
 }
 
 /// 从别名文件名中提取文档 ID。
@@ -5579,5 +5591,17 @@ mod tests {
         }
         ids.sort_unstable();
         assert_eq!(ids, (1..=12).collect::<Vec<i64>>());
+    }
+
+    /// 标题里的 `/`（如「无人机/无人艇…」）不能原样进别名，否则 `/assist/file/<alias>`
+    /// 会变成多段路径、路由 `/assist/file/:filename` 匹配不上（详情页「查看 PDF」404）
+    #[test]
+    fn alias_title_replaces_path_separators() {
+        let t = sanitize_alias_title(Some("无人机/无人艇异构协同固定时间预设性能演化控制"));
+        assert!(!t.contains('/'));
+        assert_eq!(t, "无人机_无人艇异构协同固定时间预设性能演化控制");
+        assert_eq!(sanitize_alias_title(Some("a?b#c%d&e+f g\\h")), "a_b_c_d_e_f_g_h");
+        assert_eq!(sanitize_alias_title(None), "untitled");
+        assert_eq!(sanitize_alias_title(Some("")), "untitled");
     }
 }
