@@ -35,6 +35,10 @@
           <span class="summary-label">Info 字段</span>
           <span class="summary-value">{{ infoEntries.length }} 项</span>
         </div>
+        <div class="summary-item">
+          <span class="summary-label">XMP 字段</span>
+          <span class="summary-value">{{ xmpEntries.length }} 项</span>
+        </div>
       </div>
 
       <!-- Info 字典 -->
@@ -46,6 +50,18 @@
         <p v-if="infoEntries.length === 0" class="empty-hint">PDF 未写入 Info 字典</p>
         <table v-else class="kv-table">
           <tr v-for="[key, value] in infoEntries" :key="key">
+            <th>{{ key }}</th>
+            <td>{{ value }}</td>
+          </tr>
+        </table>
+      </div>
+
+      <!-- XMP 元数据 -->
+      <div class="sub-block">
+        <div class="sub-title">XMP 元数据</div>
+        <p v-if="xmpEntries.length === 0" class="empty-hint">PDF 未写入 XMP 元数据</p>
+        <table v-else class="kv-table">
+          <tr v-for="[key, value] in xmpEntries" :key="key">
             <th>{{ key }}</th>
             <td>{{ value }}</td>
           </tr>
@@ -119,6 +135,48 @@ const infoEntries = computed<[string, string][]>(() => {
     return ia - ib
   })
   return keys.map(k => [k, String(info[k])] as [string, string])
+})
+
+/** XMP 字段按常用字段优先展示 */
+const XMP_ORDER = [
+  'dc:title',
+  'dc:creator',
+  'dc:subject',
+  'dc:description',
+  'prism:doi',
+  'pdfx:doi',
+  'crossmark:DOI',
+  'prism:publicationName',
+  'prism:volume',
+  'prism:pageRange',
+  'prism:coverDisplayDate',
+  'dc:publisher',
+  'dc:identifier',
+  'prism:url',
+  'xmp:CreateDate',
+  'xmp:ModifyDate',
+  'xmp:CreatorTool',
+  'pdf:Producer'
+]
+
+const xmpEntries = computed<[string, string][]>(() => {
+  const xmp = data.value?.pdf?.xmp || {}
+  const keys = Object.keys(xmp)
+  keys.sort((a, b) => {
+    const ia = XMP_ORDER.findIndex(k => k.toLowerCase() === a.toLowerCase())
+    const ib = XMP_ORDER.findIndex(k => k.toLowerCase() === b.toLowerCase())
+    if (ia === -1 && ib === -1) return a.localeCompare(b)
+    if (ia === -1) return 1
+    if (ib === -1) return -1
+    return ia - ib
+  })
+  const out: [string, string][] = []
+  for (const k of keys) {
+    const value = formatValue(xmp[k])
+    if (!value) continue
+    out.push([k, value])
+  }
+  return out
 })
 
 /** 启发式字段的中文标签 */

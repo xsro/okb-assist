@@ -240,6 +240,198 @@ fn xmp_values_for_local(xml: &str, local: &str) -> Vec<String> {
     out
 }
 
+/// 把 PDF 的 XMP 元数据解析成「字段名 → 值」对象（供 `/pdf-info` 报告展示）。
+pub fn xmp_metadata_fields(path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let xmp = xmp_text(path)?;
+    let fields = parse_xmp_fields(&xmp);
+    if fields.is_empty() {
+        None
+    } else {
+        Some(fields)
+    }
+}
+
+/// 轻量解析 XMP XML 为字段表：
+/// - 元素文本归到最近的字段元素（跳过 `rdf:RDF` / `rdf:Description` / `rdf:Alt` /
+///   `rdf:Seq` / `rdf:Bag` / `rdf:li` 这些结构标签，所以 `dc:creator` 里的多个
+///   `rdf:li` 会归到 `dc:creator`）；
+/// - `rdf:Description` 等标签上的非 `rdf:` / `xml:` / `xmlns` 属性也一并收集
+///   （很多 PDF 把 `prism:doi` / `pdfx:doi` 直接写成属性）；
+/// - 同名字段重复出现时合并成数组。
+fn parse_xmp_fields(xml: &str) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < xml.len() {
+        let Some(rel) = xml[cursor..].find('<') else {
+            add_xmp_text(&xml[cursor..], &stack, &mut fields);
+            break;
+        };
+        let start = cursor + rel;
+        add_xmp_text(&xml[cursor..start], &stack, &mut fields);
+        if xml[start..].starts_with("<!--") {
+            if let Some(end) = xml[start + 4..].find("-->") {
+                cursor = start + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        if xml[start..].starts_with("<![CDATA[") {
+            if let Some(end) = xml[start + 9..].find("]]>") {
+                add_xmp_text(&xml[start + 9..start + 9 + end], &stack, &mut fields);
+                cursor = start + 9 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let Some(end_rel) = xml[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel;
+        let inner = &xml[start + 1..end];
+        cursor = end + 1;
+        let trimmed = inner.trim();
+        if trimmed.is_empty() || trimmed.starts_with('?') || trimmed.starts_with('!') {
+            continue;
+        }
+        if let Some(close) = trimmed.strip_prefix('/') {
+            let name = close.trim();
+            if let Some(pos) = stack.iter().rposition(|t| t.eq_ignore_ascii_case(name)) {
+                stack.truncate(pos);
+            }
+            continue;
+        }
+        let self_closing = trimmed.ends_with('/');
+        let body = trimmed.trim_end_matches('/').trim_end();
+        let name_end = body.find(char::is_whitespace).unwrap_or(body.len());
+        let tag = &body[..name_end];
+        if tag.is_empty() {
+            continue;
+        }
+        for (k, v) in parse_xmp_attrs(&body[name_end..]) {
+            if let Some(key) = xmp_field_key(&k) {
+                push_xmp_field(&mut fields, &key, unescape_xml(&v));
+            }
+        }
+        if !self_closing {
+            stack.push(tag.to_string());
+        }
+    }
+    fields
+}
+
+fn add_xmp_text(text: &str, stack: &[String], fields: &mut serde_json::Map<String, Value>) {
+    let raw = text.trim();
+    if raw.is_empty() {
+        return;
+    }
+    let Some(key) = stack.iter().rev().find_map(|tag| xmp_field_key(tag)) else {
+        return;
+    };
+    let value = collapse_spaces(&unescape_xml(raw));
+    if !value.is_empty() {
+        push_xmp_field(fields, &key, value);
+    }
+}
+
+/// 字段名过滤：跳过 XML/RDF 结构属性与命名空间声明，保留元数据字段。
+fn xmp_field_key(raw: &str) -> Option<String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let lower = key.to_ascii_lowercase();
+    if lower.starts_with("xmlns")
+        || lower.starts_with("xml:")
+        || lower.starts_with("rdf:")
+        || lower.starts_with("x:")
+    {
+        return None;
+    }
+    let local = lower.rsplit(':').next().unwrap_or(&lower);
+    if matches!(
+        local,
+        "about" | "parsetype" | "resource" | "nodeid" | "xmptk" | "lang"
+    ) {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+fn push_xmp_field(fields: &mut serde_json::Map<String, Value>, key: &str, value: String) {
+    if value.trim().is_empty() {
+        return;
+    }
+    if let Some(existing) = fields.get_mut(key) {
+        match existing {
+            Value::String(old) => {
+                let prev = old.clone();
+                *existing = Value::Array(vec![Value::String(prev), Value::String(value)]);
+            }
+            Value::Array(arr) => arr.push(Value::String(value)),
+            _ => {}
+        }
+    } else {
+        fields.insert(key.to_string(), Value::String(value));
+    }
+}
+
+/// 解析 XML 起始标签里的 `name="value"` 属性。
+fn parse_xmp_attrs(attrs: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            if c.is_whitespace() || c == '=' || c == '/' || c == '>' {
+                break;
+            }
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = attrs[name_start..i].to_string();
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            continue;
+        }
+        i += 1;
+        let value_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let value = attrs[value_start..i].to_string();
+        if i < bytes.len() {
+            i += 1;
+        }
+        out.push((name, value));
+    }
+    out
+}
+
 /// 启发式没有从正文找到 DOI 时，用 XMP 里的 DOI 兜底。
 fn fill_xmp_doi(path: &Path, result: &mut serde_json::Map<String, Value>) {
     if result.contains_key("doi") {
@@ -407,11 +599,12 @@ pub async fn extract_pdf_report_from_path_async(
 ///   "page_count": 17,
 ///   "encrypted": false,
 ///   "info": { "Title": "...", "Author": "..." },
+///   "xmp": { "dc:title": "...", "prism:doi": "..." },
 ///   "heuristics": { "doi": "...", "volume": "..." },
 ///   "error": "仅在解析失败时出现"
 /// }
 /// ```
-/// `info` 为 PDF Info 字典原始键值；`heuristics` 为现有启发式抽取结果。
+/// `info` 为 PDF Info 字典原始键值；`xmp` 为 XMP 元数据字段；`heuristics` 为现有启发式抽取结果。
 pub fn extract_pdf_report_from_path(
     path: &Path,
     filename: Option<&str>,
@@ -472,6 +665,10 @@ fn extract_pdf_report_from_path_mupdf(
         .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
         .collect();
     report.insert("info".to_string(), serde_json::Value::Object(info));
+    report.insert(
+        "xmp".to_string(),
+        serde_json::Value::Object(xmp_metadata_fields(path).unwrap_or_default()),
+    );
 
     // 启发式抽取（与元数据抽取同一套逻辑：版面/行序 → Info 字典补空）
     let plain = extract_full_text(&doc, doc_id)
@@ -511,6 +708,10 @@ fn extract_pdf_report_from_path_mutool(
         info.insert(k.clone(), serde_json::Value::String(v.clone()));
     }
     report.insert("info".to_string(), serde_json::Value::Object(info));
+    report.insert(
+        "xmp".to_string(),
+        serde_json::Value::Object(xmp_metadata_fields(path).unwrap_or_default()),
+    );
     report.insert("page_count".to_string(), serde_json::json!(mutool_page_count(path)));
     report.insert("encrypted".to_string(), serde_json::json!(mutool_encrypted(path)));
 
@@ -3422,6 +3623,37 @@ http://dx.doi.org/10.1016/j.automatica.2016.11.006\n0005-1098/© 2016 Elsevier L
         assert_eq!(doi_from_xmp(xmp).as_deref(), Some("10.1360/SST-2023-0410"));
         // 没有 DOI 的 XMP 不胡猜
         assert_eq!(doi_from_xmp("<rdf:RDF><dc:title>No DOI here</dc:title></rdf:RDF>"), None);
+    }
+
+    #[test]
+    fn xmp_fields_parse_elements_attributes_and_lists() {
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe"><rdf:RDF>
+<rdf:Description rdf:about="" xmlns:prism="http://prismstandard.org/namespaces/basic/3.0/"
+  xmlns:dc="http://purl.org/dc/elements/1.1/" prism:doi="10.1016/j.automatica.2026.113358">
+  <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Event triggered control</rdf:li></rdf:Alt></dc:title>
+  <dc:creator><rdf:Seq><rdf:li>Lucie Baudouin</rdf:li><rdf:li>Sylvain Ervedoza</rdf:li></rdf:Seq></dc:creator>
+  <dc:description>Automatica, 196 (2027) 113358</dc:description>
+  <prism:publicationName>Automatica</prism:publicationName>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let fields = parse_xmp_fields(xmp);
+        assert_eq!(
+            fields.get("prism:doi").and_then(|v| v.as_str()),
+            Some("10.1016/j.automatica.2026.113358")
+        );
+        assert_eq!(
+            fields.get("dc:title").and_then(|v| v.as_str()),
+            Some("Event triggered control")
+        );
+        assert_eq!(
+            fields.get("dc:creator").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(2)
+        );
+        assert_eq!(
+            fields.get("prism:publicationName").and_then(|v| v.as_str()),
+            Some("Automatica")
+        );
+        assert!(fields.get("rdf:about").is_none());
+        assert!(fields.get("x:xmptk").is_none());
     }
 
     #[test]

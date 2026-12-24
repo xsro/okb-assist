@@ -270,6 +270,8 @@ export interface PdfInfoReport {
   encrypted: boolean | null
   /** PDF Info 字典原始键值 */
   info: Record<string, string>
+  /** XMP 元数据字段（dc:title / prism:doi / pdfx:doi 等） */
+  xmp: Record<string, unknown>
   /** 启发式抽取结果（标题/作者/DOI/卷期页等） */
   heuristics: Record<string, unknown>
   /** 仅在解析失败时出现 */
