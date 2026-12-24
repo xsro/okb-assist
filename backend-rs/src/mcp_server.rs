@@ -17,7 +17,10 @@ use crate::config::Settings;
 use crate::database::Database;
 use crate::models::{DocStatus, Document};
 use crate::paths;
-use crate::routers::documents::{get_or_create_alias, sync_doc_file_sizes, write_atomic};
+use crate::routers::documents::{
+    get_or_create_alias, ingest_pdf_upload, parse_extract_mode, stage_pdf_from_bytes,
+    stage_pdf_from_path, sync_doc_file_sizes, write_atomic, UploadPdfOptions, UploadPdfOutcome,
+};
 use crate::services::grep_search::{grep_search as do_grep, parse_doc_ids, GrepQuery, MatchMode};
 
 /// Document 全部列的 SELECT 语句（列顺序与 `Document` 结构体字段一致）。
@@ -33,6 +36,11 @@ const MAX_OFFSET: i64 = 10000;
 
 /// `find_replace_markdown` 单次 `all=true` 允许替换的最大命中数。
 const MAX_FIND_REPLACE: usize = 200;
+
+/// MCP `upload_pdf` 的 base64 输入上限（JSON 里 base64 会膨胀约 4/3）。
+const MAX_BASE64_PDF_BYTES: usize = 20 * 1024 * 1024;
+/// MCP 请求体上限：要容纳 20MB PDF 的 base64（约 27MB）加 JSON 包装。
+const MAX_MCP_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct McpServer {
     db: Arc<Database>,
@@ -50,6 +58,11 @@ impl McpServer {
     /// 是否允许使用写类工具（当前仅 `admin`）。
     pub fn can_write(&self) -> bool {
         matches!(self.role, Role::Admin)
+    }
+
+    /// 是否允许上传 PDF（与 HTTP 上传端点权限一致：admin / view-upload）。
+    pub fn can_upload(&self) -> bool {
+        matches!(self.role, Role::Admin | Role::ViewUpload)
     }
 
     pub async fn list_tools(&self) -> Vec<Value> {
@@ -230,11 +243,35 @@ impl McpServer {
             }),
         ];
 
+        // 上传工具：admin / view-upload 可见（与 HTTP 上传端点权限一致）
+        if self.can_upload() {
+            tools.extend(Self::upload_tools());
+        }
         // 写类工具：仅 admin 可见（非 admin 的 tools/list 里不会出现）
         if self.can_write() {
             tools.extend(Self::write_tools());
         }
         tools
+    }
+
+    /// 上传类工具定义（`upload_pdf`），admin / view-upload 可见/可用。
+    fn upload_tools() -> Vec<Value> {
+        vec![json!({
+            "name": "upload_pdf",
+            "description": "Upload a PDF into the document library (admin or view-upload only). Provide EXACTLY ONE of `path` (a PDF file on the server filesystem — streamed, best for large files / same-machine clients) or `content_base64` (base64-encoded PDF, max 20 MB — for remote clients). Supports the same dedup logic as the Web upload endpoint: file-hash dedup, then DOI dedup (explicit `doi` / PDF Info+XMP metadata / arXiv id from filename / full heuristic). On a DOI hit where the existing record has no PDF the file is attached automatically. `on_duplicate=error|skip|replace` controls what happens when a conflicting record already has a PDF; `force=true` skips all dedup. Upload ONLY creates the record and stores the PDF — it does NOT run MinerU parsing or synchronous metadata extraction; `extract_meta=full|light|false` controls the metadata/DOI lookup (default full, same as Web upload; network metadata backfill runs in the background).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Server-local path to a .pdf file (mutually exclusive with content_base64)."},
+                    "content_base64": {"type": "string", "description": "Base64-encoded PDF content (optional data:application/pdf;base64, prefix accepted). Max 20 MB decoded; mutually exclusive with path."},
+                    "filename": {"type": "string", "description": "Filename stored in the library (must end with .pdf). Defaults to the basename of `path`, or upload.pdf for base64."},
+                    "doi": {"type": "string", "description": "Optional explicit DOI (normalized like the Web upload form)."},
+                    "extract_meta": {"type": "string", "enum": ["full", "light", "false"], "default": "full", "description": "Metadata lookup mode: full (Info/XMP DOI, then heuristic PDF extraction if no DOI), light (Info/XMP DOI only), false (skip all extraction)."},
+                    "force": {"type": "boolean", "default": false, "description": "Skip all dedup checks (hash + DOI)."},
+                    "on_duplicate": {"type": "string", "enum": ["error", "skip", "replace"], "default": "error", "description": "What to do when a duplicate is found: error (return duplicate details), skip (return existing record), replace (overwrite existing PDF)."}
+                }
+            }
+        })]
     }
 
     /// 写类工具定义（Markdown 编辑），仅 `admin` 可见/可用。
@@ -302,6 +339,21 @@ impl McpServer {
                 "forbidden",
                 &format!(
                     "工具 {} 需要 admin 权限（当前角色 {}）。Markdown 编辑属于写操作，仅管理员可用。",
+                    tool,
+                    self.role.as_str()
+                )
+            )}]
+        })
+    }
+
+    /// 上传类工具的权限拒绝错误。
+    fn upload_permission_denied(&self, tool: &str) -> Value {
+        json!({
+            "isError": true,
+            "content": [{"type": "text", "text": Self::err(
+                "forbidden",
+                &format!(
+                    "工具 {} 需要 admin 或 view-upload 权限（当前角色 {}）。",
                     tool,
                     self.role.as_str()
                 )
@@ -442,6 +494,13 @@ impl McpServer {
             "get_toc" => {
                 let _id = check_required_id!();
                 self.tool_get_toc(args).await
+            }
+            // ── 上传工具（admin / view-upload）──
+            "upload_pdf" => {
+                if !self.can_upload() {
+                    return self.upload_permission_denied("upload_pdf");
+                }
+                self.tool_upload_pdf(args).await
             }
             // ── 写类工具（仅 admin）──
             "edit_markdown" => {
@@ -1404,6 +1463,293 @@ impl McpServer {
         Ok((hash, md_size))
     }
 
+    /// `upload_pdf` —— 把 PDF 入库（与 HTTP `POST /documents/upload` 共用 `ingest_pdf_upload`）。
+    async fn tool_upload_pdf(&self, args: &Value) -> String {
+        let path_arg = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let b64_arg = args
+            .get("content_base64")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let explicit_filename = args
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let extract_raw = args
+            .get("extract_meta")
+            .and_then(|v| v.as_str())
+            .unwrap_or("full")
+            .trim()
+            .to_lowercase();
+        let extract_meta = match parse_extract_mode(&extract_raw) {
+            Some(m) => m,
+            None => {
+                return Self::err(
+                    "invalid_argument",
+                    &format!("extract_meta 只支持 full / light / false，收到: {}", extract_raw),
+                )
+            }
+        };
+        let on_duplicate = args
+            .get("on_duplicate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("error")
+            .trim()
+            .to_lowercase();
+        let on_duplicate = match on_duplicate.as_str() {
+            "" | "error" => "error".to_string(),
+            "skip" => "skip".to_string(),
+            "replace" => "replace".to_string(),
+            other => {
+                return Self::err(
+                    "invalid_argument",
+                    &format!("on_duplicate 只支持 error / skip / replace，收到: {}", other),
+                )
+            }
+        };
+        let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+        let doi = args
+            .get("doi")
+            .and_then(|v| v.as_str())
+            .and_then(crate::services::pdf_meta::normalize_doi);
+
+        let (filename, staged) = match (path_arg, b64_arg) {
+            (Some(p), None) => {
+                let src = std::path::PathBuf::from(&p);
+                let meta = match tokio::fs::metadata(&src).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Self::err(
+                            "invalid_argument",
+                            &format!("文件不存在或无法访问: {} ({})", p, e),
+                        )
+                    }
+                };
+                if !meta.is_file() {
+                    return Self::err("invalid_argument", &format!("path 不是文件: {}", p));
+                }
+                let filename = explicit_filename.unwrap_or_else(|| {
+                    src.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "document.pdf".to_string())
+                });
+                if !filename.to_lowercase().ends_with(".pdf") {
+                    return Self::err(
+                        "invalid_argument",
+                        "只支持 PDF 文件（filename 需以 .pdf 结尾）",
+                    );
+                }
+                let staged = match stage_pdf_from_path(&self.settings, &src, &filename).await {
+                    Ok(v) => v,
+                    Err(e) => return Self::err("invalid_argument", &e),
+                };
+                (filename, staged)
+            }
+            (None, Some(b64)) => {
+                let filename = explicit_filename.unwrap_or_else(|| "upload.pdf".to_string());
+                if !filename.to_lowercase().ends_with(".pdf") {
+                    return Self::err(
+                        "invalid_argument",
+                        "只支持 PDF 文件（filename 需以 .pdf 结尾）",
+                    );
+                }
+                // 容忍 data URL 前缀与换行/空白
+                let raw = b64.trim();
+                let data = if let Some(rest) = raw.strip_prefix("data:") {
+                    match rest.split_once(',') {
+                        Some((_, d)) => d,
+                        None => {
+                            return Self::err(
+                                "invalid_argument",
+                                "content_base64 的 data URL 缺少逗号分隔",
+                            )
+                        }
+                    }
+                } else {
+                    raw
+                };
+                let cleaned: String = data.chars().filter(|c| !c.is_whitespace()).collect();
+                use base64::Engine;
+                let bytes = match base64::engine::general_purpose::STANDARD.decode(&cleaned) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        let trimmed = cleaned.trim_end_matches('=');
+                        match base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return Self::err(
+                                    "invalid_argument",
+                                    &format!("content_base64 解码失败: {}", e),
+                                )
+                            }
+                        }
+                    }
+                };
+                if bytes.is_empty() {
+                    return Self::err("invalid_argument", "文件为空");
+                }
+                if bytes.len() > MAX_BASE64_PDF_BYTES {
+                    return Self::err(
+                        "invalid_argument",
+                        &format!(
+                            "content_base64 解码后过大：{} 字节（上限 {} MB）；大文件请用 path",
+                            bytes.len(),
+                            MAX_BASE64_PDF_BYTES / 1024 / 1024
+                        ),
+                    );
+                }
+                let staged = match stage_pdf_from_bytes(&self.settings, &filename, &bytes).await {
+                    Ok(v) => v,
+                    Err(e) => return Self::err("invalid_argument", &e),
+                };
+                (filename, staged)
+            }
+            _ => {
+                return Self::err(
+                    "invalid_argument",
+                    "必须且只能提供 `path` 或 `content_base64` 其中之一",
+                )
+            }
+        };
+
+        let (temp_upload, upload_size, file_hash) = staged;
+        let opts = UploadPdfOptions {
+            filename: filename.clone(),
+            force,
+            extract_meta,
+            doi,
+            on_duplicate,
+        };
+        let outcome = match ingest_pdf_upload(
+            &self.db,
+            &self.settings,
+            temp_upload,
+            upload_size,
+            file_hash,
+            opts,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                let code = match e.status {
+                    StatusCode::BAD_REQUEST => "invalid_argument",
+                    StatusCode::CONFLICT => "duplicate",
+                    _ => "internal_error",
+                };
+                return Self::err(code, &e.detail);
+            }
+        };
+
+        match outcome {
+            UploadPdfOutcome::Created { id } => {
+                info!(doc_id = id, filename = %filename, "MCP upload_pdf 已入库（新建）");
+                self.upload_result_json("created", id, json!({})).await
+            }
+            UploadPdfOutcome::Attached { id, reason, same_file } => {
+                info!(doc_id = id, filename = %filename, "MCP upload_pdf 已补入已有条目（DOI 重复且缺 PDF）");
+                self.upload_result_json(
+                    "attached",
+                    id,
+                    json!({
+                        "attached": true,
+                        "reason": reason,
+                        "existing_id": id,
+                        "same_file": same_file,
+                    }),
+                )
+                .await
+            }
+            UploadPdfOutcome::Skipped { id, reason, same_file } => {
+                info!(doc_id = id, filename = %filename, "MCP upload_pdf 命中重复，按 skip 返回已有条目");
+                self.upload_result_json(
+                    "skipped",
+                    id,
+                    json!({
+                        "skipped": true,
+                        "reason": reason,
+                        "existing_id": id,
+                        "same_file": same_file,
+                    }),
+                )
+                .await
+            }
+            UploadPdfOutcome::Replaced { id, reason } => {
+                info!(doc_id = id, filename = %filename, "MCP upload_pdf 命中重复，已覆盖已有条目的 PDF");
+                self.upload_result_json(
+                    "replaced",
+                    id,
+                    json!({
+                        "replaced": true,
+                        "reason": reason,
+                        "existing_id": id,
+                    }),
+                )
+                .await
+            }
+            UploadPdfOutcome::Duplicate {
+                existing,
+                kind,
+                same_file,
+                file_hash,
+                existing_has_pdf,
+            } => {
+                let existing_id = existing.id;
+                let message = if kind == "hash" {
+                    format!(
+                        "文件已存在 (hash: {}...)",
+                        &file_hash[..16.min(file_hash.len())]
+                    )
+                } else {
+                    format!(
+                        "DOI 已存在: {}（文档 {}）",
+                        existing.doi.clone().unwrap_or_default(),
+                        existing_id
+                    )
+                };
+                Self::pretty(&json!({
+                    "error": {"code": "duplicate", "message": message},
+                    "kind": kind,
+                    "existing_id": existing_id,
+                    "same_file": same_file,
+                    "file_hash": file_hash,
+                    "has_pdf": existing_has_pdf,
+                    "existing": {
+                        "id": existing_id,
+                        "filename": existing.filename,
+                        "doi": existing.doi,
+                        "file_hash": existing.file_hash,
+                        "has_pdf": existing_has_pdf,
+                        "pdf_health": existing.pdf_health,
+                        "pdf_health_message": existing.pdf_health_message,
+                    },
+                    "hint": "文件已在库中。传 force=true 跳过去重，或用 on_duplicate=skip|replace 处理已有条目。"
+                }))
+            }
+        }
+    }
+
+    /// 上传结果统一包装：补 `status` / `id` / `doc`（与列表工具同一份 `format_doc` 形状）。
+    async fn upload_result_json(&self, status: &str, id: i64, mut extra: Value) -> String {
+        match self.fetch_doc(id).await {
+            Some(doc) => {
+                if let Some(obj) = extra.as_object_mut() {
+                    obj.insert("status".to_string(), json!(status));
+                    obj.insert("id".to_string(), json!(id));
+                    obj.insert("doc".to_string(), self.format_doc(&doc));
+                }
+                Self::pretty(&extra)
+            }
+            None => Self::err("internal_error", "文档读取失败"),
+        }
+    }
+
     /// `edit_markdown` —— 按行范围替换 / 插入 / 删行。
     async fn tool_edit_markdown(&self, args: &Value) -> String {
         let doc_id = args["id"].as_i64().unwrap_or(0);
@@ -2065,6 +2411,27 @@ fn mcp_log_enabled(target: u8) -> bool {
     MCP_LOG_LEVEL.load(Ordering::Relaxed) <= target
 }
 
+/// 日志用的参数摘要：大字符串（尤其是 `upload_pdf` 的 base64 PDF）只记录长度，
+/// 避免把整份 PDF 的 base64 写进日志（`%args.to_string()` 会先完整序列化一遍）。
+fn summarize_mcp_args(args: &Value) -> String {
+    let Some(obj) = args.as_object() else {
+        return args.to_string().chars().take(200).collect();
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for (k, v) in obj {
+        let rendered = match v {
+            Value::String(s) if s.len() > 120 => format!("<string {} bytes>", s.len()),
+            Value::Array(a) if a.len() > 20 => format!("<array {} items>", a.len()),
+            other => other.to_string(),
+        };
+        parts.push(format!("{}={}", k, rendered));
+        if parts.len() >= 10 {
+            break;
+        }
+    }
+    parts.join(", ").chars().take(200).collect()
+}
+
 // ── HTTP 端点 ──
 
 /// Streamable HTTP JSON-RPC 端点。
@@ -2085,7 +2452,7 @@ pub async fn mcp_stream_handler(
     let headers = parts.headers;
 
     // axum 0.7 的 Request body 为 `axum::body::Body`，需显式收集为字节后再转 String
-    let body_bytes = match axum::body::to_bytes(body, 10 * 1024 * 1024).await {
+    let body_bytes = match axum::body::to_bytes(body, MAX_MCP_BODY_BYTES).await {
         Ok(b) => b,
         Err(_) => {
             return (
@@ -2286,7 +2653,7 @@ pub async fn mcp_stream_handler(
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            info!(tool = %name, args = %args.to_string().chars().take(200).collect::<String>(), "MCP tool call");
+            info!(tool = %name, args = %summarize_mcp_args(&args), "MCP tool call");
             let result = server.call_tool(name, &args).await;
             debug!(tool = %name, result_len = %result.to_string().len(), "MCP tool call completed");
             json!({"jsonrpc": "2.0", "id": id, "result": result})

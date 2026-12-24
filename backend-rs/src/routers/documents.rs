@@ -126,7 +126,7 @@ pub fn extract_doc_id_from_alias(alias: &str) -> Option<i64> {
 // ── 流式上传工具 ────────────────────────────────────────
 
 /// 临时上传文件的守卫：未被 `take()` 消费时，`Drop` 会删掉文件。
-struct TempUpload {
+pub(crate) struct TempUpload {
     path: Option<std::path::PathBuf>,
 }
 
@@ -150,13 +150,36 @@ impl Drop for TempUpload {
 
 /// 上传临时目录：取 `pdf_path` 模板的上两级目录（`data/pdfs/{id}/{id}.pdf` → `data/pdfs`），
 /// 保证与最终位置同一文件系统，后面可以 rename 而不是跨设备复制。
-fn upload_temp_dir(settings: &Settings) -> std::path::PathBuf {
+pub(crate) fn upload_temp_dir(settings: &Settings) -> std::path::PathBuf {
     let sample = paths::get_pdf_path(settings, 0);
     std::path::Path::new(&sample)
         .parent()
         .and_then(|p| p.parent())
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| std::path::PathBuf::from("data/pdfs"))
+}
+
+/// 生成上传临时文件路径（文件名只用来辨识临时文件，只用安全字符并截断）。
+fn temp_upload_path(temp_dir: &std::path::Path, filename_hint: &str) -> std::path::PathBuf {
+    let safe_hint: String = filename_hint
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    temp_dir.join(format!(
+        ".upload-{}-{}-{}.part",
+        std::process::id(),
+        chrono::Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_default(),
+        safe_hint
+    ))
 }
 
 /// 把 multipart 的文件字段流式写进临时文件，边写边算 sha256。
@@ -176,26 +199,7 @@ async fn stream_field_to_temp_file(
         return Err(format!("创建上传临时目录失败: {e}"));
     }
 
-    // 文件名只用来辨识临时文件，只用安全字符并截断
-    let safe_hint: String = filename_hint
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(40)
-        .collect();
-    let tmp_path = temp_dir.join(format!(
-        ".upload-{}-{}-{}.part",
-        std::process::id(),
-        chrono::Utc::now()
-            .timestamp_nanos_opt()
-            .unwrap_or_default(),
-        safe_hint
-    ));
+    let tmp_path = temp_upload_path(temp_dir, filename_hint);
 
     let guard = TempUpload {
         path: Some(tmp_path.clone()),
@@ -1455,7 +1459,7 @@ async fn insert_document(db: &Database, doc: &Document) -> Result<i64, String> {
 /// - `light`：只读 PDF **Info 字典 + XMP 元数据** 拿 DOI → Crossref 回填，不抽正文。
 /// - `false`：完全跳过抽取（记录只有文件名 / 哈希 / 调用方显式传入的 DOI）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExtractMode {
+pub(crate) enum ExtractMode {
     Full,
     Light,
     Off,
@@ -1471,8 +1475,106 @@ impl ExtractMode {
     }
 }
 
+/// 把 MCP / 本地来源的 PDF 流式复制到上传临时目录，边写边算 sha256。
+///
+/// 与 HTTP multipart 上传走同一套临时目录与守卫：任何失败都由 `TempUpload::drop` 清理。
+pub(crate) async fn stage_pdf_from_path(
+    settings: &Settings,
+    src_path: &std::path::Path,
+    filename_hint: &str,
+) -> Result<(TempUpload, u64, String), String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let meta = tokio::fs::metadata(src_path)
+        .await
+        .map_err(|e| format!("无法读取文件信息: {e}"))?;
+    if !meta.is_file() {
+        return Err("路径不是文件".to_string());
+    }
+    if meta.len() > MAX_DOC_UPLOAD_BYTES {
+        return Err(format!(
+            "文件过大（上限 {} MB）",
+            MAX_DOC_UPLOAD_BYTES / 1024 / 1024
+        ));
+    }
+
+    let temp_dir = upload_temp_dir(settings);
+    tokio::fs::create_dir_all(&temp_dir)
+        .await
+        .map_err(|e| format!("创建上传临时目录失败: {e}"))?;
+    let tmp_path = temp_upload_path(&temp_dir, filename_hint);
+    let guard = TempUpload { path: Some(tmp_path.clone()) };
+
+    let mut src = tokio::fs::File::open(src_path)
+        .await
+        .map_err(|e| format!("打开源文件失败: {e}"))?;
+    let mut dst = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| format!("无法创建临时文件: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = src
+            .read(&mut buf)
+            .await
+            .map_err(|e| format!("读取源文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        written += n as u64;
+        if written > MAX_DOC_UPLOAD_BYTES {
+            return Err(format!(
+                "文件过大（上限 {} MB）",
+                MAX_DOC_UPLOAD_BYTES / 1024 / 1024
+            ));
+        }
+        hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])
+            .await
+            .map_err(|e| format!("写入临时文件失败: {e}"))?;
+    }
+    dst.flush().await.map_err(|e| format!("刷新临时文件失败: {e}"))?;
+    Ok((guard, written, hex::encode(hasher.finalize())))
+}
+
+/// 把内存中的 PDF 字节（MCP base64 来源）写入上传临时目录并计算 sha256。
+pub(crate) async fn stage_pdf_from_bytes(
+    settings: &Settings,
+    filename_hint: &str,
+    bytes: &[u8],
+) -> Result<(TempUpload, u64, String), String> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
+    if bytes.len() as u64 > MAX_DOC_UPLOAD_BYTES {
+        return Err(format!(
+            "文件过大（上限 {} MB）",
+            MAX_DOC_UPLOAD_BYTES / 1024 / 1024
+        ));
+    }
+    let temp_dir = upload_temp_dir(settings);
+    tokio::fs::create_dir_all(&temp_dir)
+        .await
+        .map_err(|e| format!("创建上传临时目录失败: {e}"))?;
+    let tmp_path = temp_upload_path(&temp_dir, filename_hint);
+    let guard = TempUpload { path: Some(tmp_path.clone()) };
+
+    let mut file = tokio::fs::File::create(&tmp_path)
+        .await
+        .map_err(|e| format!("无法创建临时文件: {e}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    file.write_all(bytes)
+        .await
+        .map_err(|e| format!("写入临时文件失败: {e}"))?;
+    file.flush().await.map_err(|e| format!("刷新临时文件失败: {e}"))?;
+    Ok((guard, bytes.len() as u64, hex::encode(hasher.finalize())))
+}
+
 /// 解析 `extract_meta` 表单值；`None` = 非法值（调用方返回 400）
-fn parse_extract_mode(raw: &str) -> Option<ExtractMode> {
+pub(crate) fn parse_extract_mode(raw: &str) -> Option<ExtractMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
         // 空值 / 旧版布尔写法一律当作 full，保持既有上传行为不变
         "" | "full" | "true" => Some(ExtractMode::Full),
@@ -1480,6 +1582,275 @@ fn parse_extract_mode(raw: &str) -> Option<ExtractMode> {
         "false" => Some(ExtractMode::Off),
         _ => None,
     }
+}
+
+/// 上传核心选项（HTTP 上传与 MCP `upload_pdf` 共用）。
+pub(crate) struct UploadPdfOptions {
+    pub filename: String,
+    pub force: bool,
+    pub extract_meta: ExtractMode,
+    pub doi: Option<String>,
+    pub on_duplicate: String,
+}
+
+/// 上传核心结果。
+pub(crate) enum UploadPdfOutcome {
+    Created { id: i64 },
+    Attached { id: i64, reason: &'static str, same_file: bool },
+    Skipped { id: i64, reason: &'static str, same_file: bool },
+    Replaced { id: i64, reason: &'static str },
+    Duplicate {
+        existing: Document,
+        kind: &'static str,
+        same_file: bool,
+        file_hash: String,
+        existing_has_pdf: bool,
+    },
+}
+
+/// 上传核心失败（HTTP 状态码 + detail；由调用方按协议包装）。
+pub(crate) struct UploadPdfError {
+    pub status: StatusCode,
+    pub detail: String,
+}
+
+impl UploadPdfError {
+    fn bad_request(detail: impl Into<String>) -> Self {
+        Self { status: StatusCode::BAD_REQUEST, detail: detail.into() }
+    }
+    fn internal(detail: impl Into<String>) -> Self {
+        Self { status: StatusCode::INTERNAL_SERVER_ERROR, detail: detail.into() }
+    }
+}
+
+/// PDF 上传核心：DOI 解析 / 去重（哈希 + DOI）/ 建记录或补入已有条目 / 落盘 / 后台网络元数据回填。
+///
+/// HTTP `POST /documents/upload` 与 MCP `upload_pdf` 共用这一份实现，避免两套去重与
+/// 元数据语义漂移。`temp_upload` 所有权交进来：未消费的分支由 Drop 自动删除临时文件。
+pub(crate) async fn ingest_pdf_upload(
+    db: &Arc<Database>,
+    settings: &Arc<Settings>,
+    temp_upload: TempUpload,
+    upload_size: u64,
+    file_hash: String,
+    opts: UploadPdfOptions,
+) -> Result<UploadPdfOutcome, UploadPdfError> {
+    let UploadPdfOptions { filename, force, extract_meta, doi, on_duplicate } = opts;
+    if !filename.to_lowercase().ends_with(".pdf") {
+        return Err(UploadPdfError::bad_request("只支持 PDF 文件"));
+    }
+    if upload_size == 0 {
+        return Err(UploadPdfError::bad_request("文件为空"));
+    }
+
+    // ── DOI 解析（显式字段优先，其次 PDF 的 Info 字典与 XMP 元数据）──
+    // 两处都只需结构读取（`mutool show trailer.Info` / `trailer/Root/Metadata`，
+    // mupdf 对应 `/Info` 与 XMP 包），不抽正文；现代出版商常只写 XMP、不写 `/Info`。
+    // light / full 两种模式都先走这一步；`extract_meta=false` 完全不读 PDF。
+    let mut doi_field = doi.and_then(|d| normalize_doi(&d));
+    if doi_field.is_none() && extract_meta != ExtractMode::Off {
+        if let Some(doi) = crate::services::pdf_meta::doi_from_pdf_metadata_async(
+            temp_upload.path().to_string_lossy().to_string(),
+        )
+        .await
+        {
+            tracing::info!("从 PDF Info 字典 / XMP 元数据取到 DOI: {}", doi);
+            doi_field = Some(doi);
+        }
+    }
+    // arXiv 的 PDF 未必写 `/DOI`（旧版只有 `/arXivID`，再老一点连 PDF 元数据都没有），
+    // 但 arXiv 的下载名就是 id（`2612.07609v1.pdf`）—— 用文件名兜出 DataCite DOI。
+    if doi_field.is_none() && extract_meta != ExtractMode::Off {
+        if let Some(doi) = crate::services::arxiv::id_from_filename(&filename)
+            .and_then(|id| crate::services::arxiv::doi_of(&id))
+        {
+            tracing::info!("按文件名认出 arXiv id，推出 DOI: {}", doi);
+            doi_field = Some(doi);
+        }
+    }
+
+    // ── 去重 ────────────────────────────────────────────────────────────
+    // 1. 哈希去重：只查 `file_hash` 索引，完全不碰 PDF 内容；
+    // 2. DOI 去重：用显式字段或 Info 字典 / XMP 里的 DOI；`full` 模式且两者都没有 DOI 时
+    //    退化为启发式抽取（顺带从正文里搜出 DOI）再比对。
+    // 命中重复时临时文件由 `TempUpload` 的 Drop 自动删除。
+    let mut dup: Option<(Document, &'static str)> = None;
+    // 去重阶段可能已经把元数据抽出来了，后面建记录时直接复用，不重复起 mutool 子进程
+    let mut meta_cache: Option<Value> = None;
+    if !force {
+        if let Some(existing) = find_doc_by_hash(db, &file_hash).await {
+            dup = Some((existing, "hash"));
+        } else {
+            // Info 字典 / XMP 都没有 DOI + full 模式：启发式抽取（题名/作者/年份/DOI…）
+            if doi_field.is_none() && extract_meta == ExtractMode::Full {
+                let meta = extract_pdf_metadata_from_path_async(
+                    temp_upload.path().to_string_lossy().to_string(),
+                    Some(filename.clone()),
+                    None,
+                )
+                .await;
+                doi_field = meta_doi(&meta);
+                meta_cache = Some(meta);
+            }
+            if let Some(doi) = doi_field.clone() {
+                if let Some(existing) = find_doc_by_doi(db, &doi).await {
+                    dup = Some((existing, "doi"));
+                }
+            }
+        }
+    }
+
+    if let Some((existing, kind)) = dup {
+        let existing_id = existing.id;
+        let same_file = existing.file_hash.as_deref() == Some(file_hash.as_str());
+        let existing_has_pdf = doc_has_pdf_file(settings, &existing);
+
+        // DOI 命中且已有条目**正好缺 PDF**：把这次上传的文件补进那个条目，不新建记录。
+        if kind == "doi" && !existing_has_pdf && !same_file {
+            tracing::info!(
+                "上传命中 DOI 重复（{} → 文档 {}），该条目没有 PDF，直接把本次文件补进去",
+                doi_field.clone().unwrap_or_default(),
+                existing_id
+            );
+            if let Err(e) = persist_pdf_for_doc(
+                db,
+                settings,
+                existing_id,
+                temp_upload,
+                &file_hash,
+                doi_field.clone(),
+            )
+            .await
+            {
+                return Err(UploadPdfError::internal(e));
+            }
+            return Ok(UploadPdfOutcome::Attached { id: existing_id, reason: kind, same_file: false });
+        }
+
+        match on_duplicate.as_str() {
+            // 跳过：直接把已存在文档返回给调用方（不新建）
+            "skip" => {
+                return Ok(UploadPdfOutcome::Skipped { id: existing_id, reason: kind, same_file });
+            }
+            // 覆盖：用本次上传的 PDF 替掉已存在文档的文件（文件完全相同则等价于跳过）
+            "replace" => {
+                if same_file {
+                    return Ok(UploadPdfOutcome::Skipped { id: existing_id, reason: kind, same_file: true });
+                }
+                if let Err(e) = persist_pdf_for_doc(
+                    db,
+                    settings,
+                    existing_id,
+                    temp_upload,
+                    &file_hash,
+                    doi_field.clone(),
+                )
+                .await
+                {
+                    return Err(UploadPdfError::internal(e));
+                }
+                return Ok(UploadPdfOutcome::Replaced { id: existing_id, reason: kind });
+            }
+            // 默认：返回冲突信息，把命中的原因与已有文档的关键信息都带回去
+            _ => {
+                return Ok(UploadPdfOutcome::Duplicate {
+                    existing,
+                    kind,
+                    same_file,
+                    file_hash,
+                    existing_has_pdf,
+                });
+            }
+        }
+    }
+
+    // PDF 元数据（后台线程读临时文件，不占用请求内存）：
+    // - 已经从前端 / Info 字典 / XMP 拿到 DOI（`doi_field` 非空）时不在同步阶段抽正文，
+    //   直接交给后台 Crossref 补全（失败时 `run_crossref_or_heuristic` 会自动回退启发式）；
+    // - Info/XMP 都没有 DOI 的 `full` 模式才在这里启发式抽取（去重阶段若已抽过就直接复用）；
+    // - `light` 只读 Info 字典 / XMP（DOI 已在上一步拿到）、`false` 完全跳过。
+    // `heuristic_ran` 决定上传完成后 Crossref 查不到时还要不要回退到启发式抽取（已经抽过就不重复）。
+    let heuristic_ran = meta_cache.is_some();
+    let meta = match meta_cache {
+        Some(m) => m,
+        None if extract_meta == ExtractMode::Full && doi_field.is_none() => {
+            extract_pdf_metadata_from_path_async(
+                temp_upload.path().to_string_lossy().to_string(),
+                Some(filename.clone()),
+                None,
+            )
+            .await
+        }
+        None => serde_json::Value::Object(serde_json::Map::new()),
+    };
+
+    let mut doc = Document {
+        id: 0,
+        filename: filename.clone(),
+        file_hash: Some(file_hash),
+        title: None,
+        authors: None,
+        year: None,
+        doi: doi_field.clone(),
+        source: None,
+        journal: None,
+        keywords: None,
+        abstract_text: None,
+        category: None,
+        doc_type: None,
+        language: None,
+        i18n: None,
+        mineru_task_id: None,
+        fs_synced_at: None,
+        qdrant_collection: None,
+        vector_db_id: None,
+        created_at: None,
+        updated_at: None,
+        pdf_size: None,
+        md_size: None,
+        zip_size: None,
+        pdf_health: None,
+        pdf_health_message: None,
+    };
+    fill_meta_fields(&mut doc, &meta);
+
+    // 复用最小可用 ID：空号在 INSERT 语句内计算（见 `NEXT_GAP_ID_SQL`），并发安全
+    let doc_id = match insert_document(db, &doc).await {
+        Ok(id) => id,
+        Err(e) => return Err(UploadPdfError::internal(e)),
+    };
+
+    // 保存 PDF 文件：临时文件已被流式写好，这里只是搬位置（同盘 rename，零拷贝）
+    let pdf_path = paths::get_pdf_path(settings, doc_id);
+    if let Err(e) = persist_temp_file(temp_upload, &pdf_path).await {
+        return Err(UploadPdfError::internal(format!("保存文件失败: {}", e)));
+    }
+
+    // 写时同步：更新文件大小到数据库
+    sync_doc_file_sizes(db, settings, doc_id).await;
+
+    // 有 DOI（显式字段 / Info 字典或 XMP / full 模式从正文搜到的）就后台跑 Crossref 回填权威元数据；
+    // `full` 模式下 Crossref 查不到时回退为 PDF 启发式抽取（`light` 不回退）。
+    // `extract_meta=false` 完全不做抽取，也就没有回填。
+    if extract_meta != ExtractMode::Off && doc.doi.is_some() {
+        let fallback_heuristic = extract_meta == ExtractMode::Full && !heuristic_ran;
+        tracing::info!(
+            "文档 {} 上传完成（extract_meta={}），后台按 DOI 获取 Crossref 元数据（回退启发式抽取：{}）",
+            doc_id,
+            extract_meta.as_str(),
+            fallback_heuristic
+        );
+        let db = db.clone();
+        let settings = settings.clone();
+        tokio::spawn(run_crossref_or_heuristic(
+            db,
+            settings,
+            doc_id,
+            fallback_heuristic,
+        ));
+    }
+
+    Ok(UploadPdfOutcome::Created { id: doc_id })
 }
 
 async fn upload_document(
@@ -1596,314 +1967,136 @@ async fn upload_document(
         return (StatusCode::BAD_REQUEST, Json(json!({"detail": "文件为空"}))).into_response();
     }
 
-    // ── DOI 解析（显式字段优先，其次 PDF 的 Info 字典与 XMP 元数据）──
-    // 两处都只需结构读取（`mutool show trailer.Info` / `trailer/Root/Metadata`，
-    // mupdf 对应 `/Info` 与 XMP 包），不抽正文；现代出版商常只写 XMP、不写 `/Info`。
-    // light / full 两种模式都先走这一步；`extract_meta=false` 完全不读 PDF。
-    if doi_field.is_none() && extract_meta != ExtractMode::Off {
-        if let Some(doi) = crate::services::pdf_meta::doi_from_pdf_metadata_async(
-            temp_upload.path().to_string_lossy().to_string(),
-        )
-        .await
-        {
-            tracing::info!("从 PDF Info 字典 / XMP 元数据取到 DOI: {}", doi);
-            doi_field = Some(doi);
-        }
-    }
-    // arXiv 的 PDF 未必写 `/DOI`（旧版只有 `/arXivID`，再老一点连 PDF 元数据都没有），
-    // 但 arXiv 的下载名就是 id（`2612.07609v1.pdf`）—— 用文件名兜出 DataCite DOI。
-    if doi_field.is_none() && extract_meta != ExtractMode::Off {
-        if let Some(doi) = crate::services::arxiv::id_from_filename(&filename)
-            .and_then(|id| crate::services::arxiv::doi_of(&id))
-        {
-            tracing::info!("按文件名认出 arXiv id，推出 DOI: {}", doi);
-            doi_field = Some(doi);
-        }
-    }
+    let opts = UploadPdfOptions {
+        filename,
+        force,
+        extract_meta,
+        doi: doi_field,
+        on_duplicate,
+    };
+    let outcome = match ingest_pdf_upload(
+        &db,
+        &settings,
+        temp_upload,
+        upload_size,
+        file_hash,
+        opts,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return (e.status, Json(json!({"detail": e.detail}))).into_response(),
+    };
 
-    // ── 去重 ────────────────────────────────────────────────────────────
-    // 1. 哈希去重：只查 `file_hash` 索引，完全不碰 PDF 内容（原来的实现先抽元数据再比对，
-    //    重复上传时要白白拆一次 PDF）；
-    // 2. DOI 去重：用显式字段或 Info 字典 / XMP 里的 DOI；`full` 模式且两者都没有 DOI 时
-    //    退化为启发式抽取（顺带从正文里搜出 DOI）再比对。
-    // 命中重复时临时文件由 `TempUpload` 的 Drop 自动删除。
-    let mut dup: Option<(Document, &'static str)> = None;
-    // 去重阶段可能已经把元数据抽出来了，后面建记录时直接复用，不重复起 mutool 子进程
-    let mut meta_cache: Option<Value> = None;
-    if !force {
-        if let Some(existing) = find_doc_by_hash(&db, &file_hash).await {
-            dup = Some((existing, "hash"));
-        } else {
-            // Info 字典 / XMP 都没有 DOI + full 模式：启发式抽取（题名/作者/年份/DOI…）
-            if doi_field.is_none() && extract_meta == ExtractMode::Full {
-                let meta = extract_pdf_metadata_from_path_async(
-                    temp_upload.path().to_string_lossy().to_string(),
-                    Some(filename.clone()),
-                    None,
-                )
-                .await;
-                doi_field = meta_doi(&meta);
-                meta_cache = Some(meta);
+    match outcome {
+        UploadPdfOutcome::Created { id } => match fetch_doc(&db, id).await {
+            Ok(Some(doc)) => {
+                (StatusCode::OK, Json(json!(doc_to_out(&doc, &settings, &db).await))).into_response()
             }
-            if let Some(doi) = doi_field.clone() {
-                if let Some(existing) = find_doc_by_doi(&db, &doi).await {
-                    dup = Some((existing, "doi"));
-                }
-            }
-        }
-    }
-
-    if let Some((existing, kind)) = dup {
-        let existing_id = existing.id;
-        let same_file = existing.file_hash.as_deref() == Some(file_hash.as_str());
-        let existing_has_pdf = doc_has_pdf_file(&settings, &existing);
-
-        // DOI 命中且已有条目**正好缺 PDF**：把这次上传的文件补进那个条目，不新建记录。
-        // 这种情况没必要再问用户（原有条目就是「只有书目、没有正文」的半成品），
-        // 直接补上并回 `status: attached`。
-        if kind == "doi" && !existing_has_pdf && !same_file {
-            tracing::info!(
-                "上传命中 DOI 重复（{} → 文档 {}），该条目没有 PDF，直接把本次文件补进去",
-                doi_field.clone().unwrap_or_default(),
-                existing_id
-            );
-            if let Err(e) = persist_pdf_for_doc(
-                &db,
-                &settings,
-                existing_id,
-                temp_upload,
-                &file_hash,
-                doi_field.clone(),
+            _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "文档创建失败"}))).into_response(),
+        },
+        UploadPdfOutcome::Attached { id, reason, same_file } => match fetch_doc(&db, id).await {
+            Ok(Some(doc)) => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "attached",
+                    "attached": true,
+                    "reason": reason,
+                    "existing_id": id,
+                    "same_file": same_file,
+                    "id": id,
+                    "doc": doc_to_out(&doc, &settings, &db).await,
+                })),
             )
-            .await
-            {
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e})))
-                    .into_response();
-            }
-            return match fetch_doc(&db, existing_id).await {
-                Ok(Some(doc)) => (
-                    StatusCode::OK,
-                    Json(json!({
-                        "status": "attached",
-                        "attached": true,
-                        "reason": kind,
-                        "existing_id": existing_id,
-                        "same_file": false,
-                        "id": existing_id,
-                        "doc": doc_to_out(&doc, &settings, &db).await,
-                    })),
+                .into_response(),
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": "文档更新失败"})),
+            )
+                .into_response(),
+        },
+        UploadPdfOutcome::Skipped { id, reason, same_file } => match fetch_doc(&db, id).await {
+            Ok(Some(doc)) => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "skipped",
+                    "skipped": true,
+                    "reason": reason,
+                    "existing_id": id,
+                    "same_file": same_file,
+                    "id": id,
+                    "doc": doc_to_out(&doc, &settings, &db).await,
+                })),
+            )
+                .into_response(),
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": "文档更新失败"})),
+            )
+                .into_response(),
+        },
+        UploadPdfOutcome::Replaced { id, reason } => match fetch_doc(&db, id).await {
+            Ok(Some(doc)) => (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "replaced",
+                    "replaced": true,
+                    "reason": reason,
+                    "existing_id": id,
+                    "id": id,
+                    "doc": doc_to_out(&doc, &settings, &db).await,
+                })),
+            )
+                .into_response(),
+            _ => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": "文档更新失败"})),
+            )
+                .into_response(),
+        },
+        UploadPdfOutcome::Duplicate {
+            existing,
+            kind,
+            same_file,
+            file_hash,
+            existing_has_pdf,
+        } => {
+            let existing_id = existing.id;
+            let message = if kind == "hash" {
+                format!(
+                    "文件已存在 (hash: {}...)",
+                    &file_hash[..16.min(file_hash.len())]
                 )
-                    .into_response(),
-                _ => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"detail": "文档更新失败"})),
+            } else {
+                format!(
+                    "DOI 已存在: {}（文档 {}）",
+                    existing.doi.clone().unwrap_or_default(),
+                    existing_id
                 )
-                    .into_response(),
             };
-        }
-
-        match on_duplicate.as_str() {
-            // 跳过：直接把已存在文档返回给调用方（200，不新建）
-            "skip" => {
-                let out = doc_to_out(&existing, &settings, &db).await;
-                return (
-                    StatusCode::OK,
-                    Json(json!({
-                        "status": "skipped",
-                        "skipped": true,
-                        "reason": kind,
-                        "existing_id": existing_id,
-                        "same_file": same_file,
-                        // 兼容只读 `id` 的客户端
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "duplicate",
+                    "kind": kind,
+                    "message": message,
+                    "existing_id": existing_id,
+                    "same_file": same_file,
+                    "file_hash": file_hash,
+                    "has_pdf": existing_has_pdf,
+                    "existing": {
                         "id": existing_id,
-                        "doc": out,
-                    })),
-                )
-                    .into_response();
-            }
-            // 覆盖：用本次上传的 PDF 替掉已存在文档的文件（文件完全相同则等价于跳过）
-            "replace" => {
-                if same_file {
-                    let out = doc_to_out(&existing, &settings, &db).await;
-                    return (
-                        StatusCode::OK,
-                        Json(json!({
-                            "status": "skipped",
-                            "skipped": true,
-                            "reason": kind,
-                            "existing_id": existing_id,
-                            "same_file": true,
-                            "id": existing_id,
-                            "doc": out,
-                        })),
-                    )
-                        .into_response();
-                }
-                if let Err(e) = persist_pdf_for_doc(
-                    &db,
-                    &settings,
-                    existing_id,
-                    temp_upload,
-                    &file_hash,
-                    doi_field.clone(),
-                )
-                .await
-                {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e})))
-                        .into_response();
-                }
-                return match fetch_doc(&db, existing_id).await {
-                    Ok(Some(doc)) => (
-                        StatusCode::OK,
-                        Json(json!({
-                            "status": "replaced",
-                            "replaced": true,
-                            "reason": kind,
-                            "existing_id": existing_id,
-                            "id": existing_id,
-                            "doc": doc_to_out(&doc, &settings, &db).await,
-                        })),
-                    )
-                        .into_response(),
-                    _ => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"detail": "文档更新失败"})),
-                    )
-                        .into_response(),
-                };
-            }
-            // 默认：409，把命中的原因与已有文档的关键信息都带回去，方便客户端决策
-            _ => {
-                let message = if kind == "hash" {
-                    format!(
-                        "文件已存在 (hash: {}...)",
-                        &file_hash[..16.min(file_hash.len())]
-                    )
-                } else {
-                    format!(
-                        "DOI 已存在: {}（文档 {}）",
-                        existing.doi.clone().unwrap_or_default(),
-                        existing_id
-                    )
-                };
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({
-                        "error": "duplicate",
-                        "kind": kind,
-                        "message": message,
-                        "existing_id": existing_id,
-                        "same_file": same_file,
-                        "file_hash": file_hash,
+                        "filename": existing.filename,
+                        "doi": existing.doi,
+                        "file_hash": existing.file_hash,
                         "has_pdf": existing_has_pdf,
-                        "existing": {
-                            "id": existing_id,
-                            "filename": existing.filename,
-                            "doi": existing.doi,
-                            "file_hash": existing.file_hash,
-                            "has_pdf": existing_has_pdf,
-                            "pdf_health": existing.pdf_health,
-                            "pdf_health_message": existing.pdf_health_message,
-                        },
-                    })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    // PDF 元数据（后台线程读临时文件，不占用请求内存）：
-    // - 已经从前端 / Info 字典 / XMP 拿到 DOI（`doi_field` 非空）时不在同步阶段抽正文，
-    //   直接交给后台 Crossref 补全（失败时 `run_crossref_or_heuristic` 会自动回退启发式）；
-    // - Info/XMP 都没有 DOI 的 `full` 模式才在这里启发式抽取（去重阶段若已抽过就直接复用）；
-    // - `light` 只读 Info 字典 / XMP（DOI 已在上一步拿到）、`false` 完全跳过。
-    // `heuristic_ran` 决定上传完成后 Crossref 查不到时还要不要回退到启发式抽取（已经抽过就不重复）。
-    let heuristic_ran = meta_cache.is_some();
-    let meta = match meta_cache {
-        Some(m) => m,
-        None if extract_meta == ExtractMode::Full && doi_field.is_none() => {
-            extract_pdf_metadata_from_path_async(
-                temp_upload.path().to_string_lossy().to_string(),
-                Some(filename.clone()),
-                None,
+                        "pdf_health": existing.pdf_health,
+                        "pdf_health_message": existing.pdf_health_message,
+                    },
+                })),
             )
-            .await
+                .into_response()
         }
-        None => serde_json::Value::Object(serde_json::Map::new()),
-    };
-
-    let mut doc = Document {
-        id: 0,
-        filename: filename.clone(),
-        file_hash: Some(file_hash),
-        title: None,
-        authors: None,
-        year: None,
-        doi: doi_field.clone(),
-        source: None,
-        journal: None,
-        keywords: None,
-        abstract_text: None,
-        category: None,
-        doc_type: None,
-        language: None,
-        i18n: None,
-        mineru_task_id: None,
-        fs_synced_at: None,
-        qdrant_collection: None,
-        vector_db_id: None,
-        created_at: None,
-        updated_at: None,
-        pdf_size: None,
-        md_size: None,
-        zip_size: None,
-        pdf_health: None,
-        pdf_health_message: None,
-    };
-    fill_meta_fields(&mut doc, &meta);
-
-    // 复用最小可用 ID：空号在 INSERT 语句内计算（见 `NEXT_GAP_ID_SQL`），并发安全
-    let doc_id = match insert_document(&db, &doc).await {
-        Ok(id) => id,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))).into_response()
-        }
-    };
-
-    // 保存 PDF 文件：临时文件已被流式写好，这里只是搬位置（同盘 rename，零拷贝）
-    let pdf_path = paths::get_pdf_path(&settings, doc_id);
-    if let Err(e) = persist_temp_file(temp_upload, &pdf_path).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": format!("保存文件失败: {}", e)}))).into_response();
-    }
-
-    // 写时同步：更新文件大小到数据库
-    sync_doc_file_sizes(&db, &settings, doc_id).await;
-
-    // 有 DOI（显式字段 / Info 字典或 XMP / full 模式从正文搜到的）就后台跑 Crossref 回填权威元数据；
-    // `full` 模式下 Crossref 查不到时回退为 PDF 启发式抽取（`light` 不回退）。
-    // `extract_meta=false` 完全不做抽取，也就没有回填。
-    if extract_meta != ExtractMode::Off && doc.doi.is_some() {
-        let fallback_heuristic = extract_meta == ExtractMode::Full && !heuristic_ran;
-        tracing::info!(
-            "文档 {} 上传完成（extract_meta={}），后台按 DOI 获取 Crossref 元数据（回退启发式抽取：{}）",
-            doc_id,
-            extract_meta.as_str(),
-            fallback_heuristic
-        );
-        let db = db.clone();
-        let settings = settings.clone();
-        tokio::spawn(run_crossref_or_heuristic(
-            db,
-            settings,
-            doc_id,
-            fallback_heuristic,
-        ));
-    }
-
-    // 返回文档信息
-    match fetch_doc(&db, doc_id).await {
-        Ok(Some(doc)) => (StatusCode::OK, Json(json!(doc_to_out(&doc, &settings, &db).await))).into_response(),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": "文档创建失败"}))).into_response(),
     }
 }
 

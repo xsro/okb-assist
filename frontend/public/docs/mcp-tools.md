@@ -19,11 +19,13 @@ OKB-Assist MCP 服务器提供以下工具，供 AI 助手（如 CodeBuddy、Cla
 | `get_facets` | **分面统计**：按 `journal`/`year`/`doc_type`/`source`/`language`/`pdf_health`/`category` 聚合计数 | `field`, `query`, `journal`, `year_from`, `year_to`, `limit` |
 | `list_doc_types` | 列出所有已使用的文献类型 + 标准类型词表（`standard`，含中文标签；筛选时应以它为准） | 无 |
 | `get_toc` | 获取文献目录（标题+行号），不受分页影响 | `id` |
+| `upload_pdf` 🔑 | **上传 PDF** 入库（`path` 本地路径或 `content_base64`，与 Web 上传共用去重/DOI/元数据逻辑；只入库不解析） | `path`, `content_base64`, `filename`, `doi`, `extract_meta`, `force`, `on_duplicate` |
 | `edit_markdown` 🔒 | **编辑**文献 Markdown 源码（按行范围替换/插入/删行，支持 `expected_text` 校验与 `dry_run` 预览） | `id`, `line_start`, `line_count`, `content`, `delete`, `expected_text`, `base_hash`, `dry_run` |
 | `replace_markdown` 🔒 | **整篇覆盖**文献 Markdown（要求显式提供非空内容） | `id`, `content`, `base_hash`, `dry_run` |
 | `find_replace_markdown` 🔒 | Markdown 字面量查找替换（默认要求唯一命中，`all=true` 替换全部） | `id`, `find`, `replace`, `all`, `base_hash`, `dry_run` |
 
 > 🔒 标记的工具是**写操作**，仅 `admin` 角色的调用方可见且可用：非 admin 的 `tools/list` 里不会出现，直接调用会返回 `forbidden` 错误。
+> 🔑 标记的 `upload_pdf` 与 HTTP 上传端点权限一致：**`admin` 和 `view-upload`** 可见且可用，其他角色看不到、直接调用返回 `forbidden`。
 
 ---
 
@@ -562,6 +564,70 @@ curl -s -H "Authorization: Bearer okb_..." \
   ]
 }
 ```
+
+---
+
+### `upload_pdf` — 上传 PDF
+
+把一份 PDF 上传进文献库。上传只**创建/更新记录并保存 PDF 文件**，**不会**自动触发 MinerU 解析或向量索引；解析请另行调用流水线。与 Web 上传接口（`POST /assist/api/documents/upload`）共用同一套实现：DOI 解析、哈希/DOI 去重、新建或补入已有条目、后台网络元数据回填都一致。
+
+**权限：** `admin` 或 `view-upload`（其他角色的 `tools/list` 里不会出现，直接调用返回 `forbidden`）。
+
+**参数：**
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `path` | string | — | **服务端本地**的 `.pdf` 文件路径（流式读取，支持大文件；与 `content_base64` 二选一） |
+| `content_base64` | string | — | base64 编码的 PDF 内容（可带 `data:application/pdf;base64,` 前缀；解码后上限 20 MB；与 `path` 二选一） |
+| `filename` | string | path 的文件名 / `upload.pdf` | 入库文件名，必须以 `.pdf` 结尾 |
+| `doi` | string | — | 显式 DOI（会按上传接口同样规则归一化） |
+| `extract_meta` | string | `"full"` | `full`：先读 PDF Info/XMP 的 DOI，没有 DOI 时再启发式抽正文；`light`：只读 Info/XMP 的 DOI；`false`：完全跳过抽取。与网络元数据回填异步执行 |
+| `force` | bool | `false` | 跳过全部去重（哈希 + DOI） |
+| `on_duplicate` | string | `"error"` | 命中重复（且有 PDF）时的行为：`error` 返回重复详情、`skip` 返回已有条目、`replace` 用本次 PDF 覆盖已有条目 |
+| `dry_run` | — | — | 暂无（上传即落盘） |
+
+**去重语义（与 Web 上传一致）：**
+
+- 先按 `file_hash` 查重；未命中再按 DOI（显式 `doi` → PDF Info/XMP → 文件名里的 arXiv id → `full` 模式启发式抽取）。
+- DOI 命中且已有条目**没有 PDF** → 自动补入该条目，返回 `status: "attached"`（不需要 `on_duplicate`）。
+- 已有条目**已有 PDF** → 按 `on_duplicate` 处理；默认返回 `error.code = "duplicate"`，携带 `existing_id` / `kind` / `file_hash` / `same_file` / `has_pdf` 等，可据此决定重试 `skip` 或 `replace`。
+
+**返回格式：**
+
+```json
+{
+  "status": "created",
+  "id": 1234,
+  "doc": {
+    "id": 1234,
+    "filename": "paper.pdf",
+    "title": "…",
+    "has_pdf": true,
+    "pdf_size": 1234567,
+    "status": "uploaded",
+    "detail_url": "http://127.0.0.1:5001/assist/detail/1234"
+  }
+}
+```
+
+`status` 可能为 `created` / `attached` / `skipped` / `replaced`；`doc` 与 `get_document_info` 返回形状一致（含 `detail_url`、`markdown_url` 等）。
+
+**重复时的返回（默认 `on_duplicate=error`）：**
+
+```json
+{
+  "error": {"code": "duplicate", "message": "DOI 已存在: 10.xxxx/xxxx（文档 1234）"},
+  "kind": "doi",
+  "existing_id": 1234,
+  "same_file": false,
+  "file_hash": "…",
+  "has_pdf": true,
+  "existing": { "id": 1234, "filename": "paper.pdf", "doi": "10.xxxx/xxxx", "has_pdf": true, "pdf_health": null },
+  "hint": "文件已在库中。传 force=true 跳过去重，或用 on_duplicate=skip|replace 处理已有条目。"
+}
+```
+
+> MCP 请求体上限已放宽到 32 MB 以容纳 20 MB PDF 的 base64（约 27 MB）。更大的文件请把 PDF 放到服务端可用路径后用 `path` 传入。
 
 ---
 
