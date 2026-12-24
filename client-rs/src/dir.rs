@@ -879,7 +879,7 @@ fn doi_from_pdf_info(path: &Path) -> Result<Option<String>> {
     }
 
     // Info 字典里没有 DOI（或连 Info 都读不出）→ 回落 XMP
-    if let Some(doi) = xmp_text_from_pdf(path).and_then(|xmp| doi_from_xmp(&xmp)) {
+    if let Some(doi) = xmp_doi_from_pdf(path) {
         return Ok(Some(doi));
     }
     match info_err {
@@ -888,10 +888,17 @@ fn doi_from_pdf_info(path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// 取 PDF 的 XMP 元数据文本（不抽正文）：先扫原始字节里的未压缩 XMP 包（快，
-/// 大多数文件 XMP 都不压缩），找不到再让 lopdf 解 `/Metadata` 流（支持 Flate 压缩的 XMP）。
-fn xmp_text_from_pdf(path: &Path) -> Option<String> {
-    raw_xmp_text(path).or_else(|| lopdf_xmp_text(path))
+/// 从 PDF 的 XMP 里取 DOI（不抽正文）：两个来源都要试，**拿到 XMP 文本不等于拿到了文档元数据**——
+/// 一个 PDF 里可能有好几个 XMP 包（内嵌图片的 exif XMP 也长一个样，原始字节扫描会先碰到它）：
+/// 1) 原始字节里的未压缩 XMP 包（快，常见情况；可能只是图片的 XMP，拿不到 DOI 就继续）；
+/// 2) Catalog 的 `/Metadata` 流（文档级 XMP，可 Flate 压缩；lopdf 解析整份结构，较慢）。
+fn xmp_doi_from_pdf(path: &Path) -> Option<String> {
+    if let Some(xmp) = raw_xmp_text(path) {
+        if let Some(doi) = doi_from_xmp(&xmp) {
+            return Some(doi);
+        }
+    }
+    lopdf_xmp_text(path).and_then(|xmp| doi_from_xmp(&xmp))
 }
 
 /// 从原始字节流里分块找 XMP 包（`<x:xmpmeta` / `<rdf:RDF`），收集到闭合标签，上限 512KB。
@@ -1462,3 +1469,4 @@ mod doi_tests {
         assert_eq!(doi_from_xmp(xmp2).as_deref(), Some("10.1000/raw-scan"));
     }
 }
+
