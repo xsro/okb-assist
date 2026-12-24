@@ -154,14 +154,20 @@ okb-client zotero data\我的文库.csv -y             # 不询问，新建与�
 | 提不到 DOI | 哈希比对请求失败 | 本次不动它，清单单独列「未能比对」，可重跑 |
 
 - **需要上传的文件才计算哈希**：DOI 已经能定位到带 PDF 的条目就不读文件算 sha256，比旧版「逐个先算全目录哈希」快；
-- DOI 取自 Info 字典（`lopdf::Document::load_metadata`，只解析文件结构与 Info 字典、**不抽取正文**），
-  整本字典的字符串值都扫一遍；命中多个时按键名可信度取：**带 `article` 的 DOI 键 > 纯 `/doi` > 其他含 `doi` 的键
-  （`/WPS-JOURNALDOI` 这类刊级 DOI）> 其余字段**，`(ISSN)` / `(ISBN)` 形态的刊级/书级标识直接跳过
-  （WPS 导出的 PDF 常同时写 `/WPS-ARTICLEDOI` 与 `/WPS-JOURNALDOI`，后者会把同刊文章并成一条记录）；
-  排序后再扫，所以同一个文件每次比对出的 DOI 都一样；
-  扫描规则与服务端 `pdf_meta::scan_doi` 对齐（含「`10.3969/j. issn.…`」这种被空格折断的接续）；
-  **同一个值两边算出来一样**，但字典里有多个 DOI 键时客户端可能和服务端不同 —— 服务端
-  `doi_from_info_dict()` 按字典顺序取第一个命中（`custom` 是无序 map，可能拿到刊级 DOI），客户端按上面的键名排序取。
+- DOI 取自 **Info 字典 + XMP 元数据**（只解析文件结构与元数据、**不抽取正文**）：
+  - **Info 字典**（`lopdf::Document::load_metadata`）：整本字典的字符串值都扫一遍；命中多个时按键名可信度取：
+    **带 `article` 的 DOI 键 > 纯 `/doi` > 其他含 `doi` 的键（`/WPS-JOURNALDOI` 这类刊级 DOI）> 其余字段**，
+    `(ISSN)` / `(ISBN)` 形态的刊级/书级标识直接跳过（WPS 导出的 PDF 常同时写 `/WPS-ARTICLEDOI` 与
+    `/WPS-JOURNALDOI`，后者会把同刊文章并成一条记录）；排序后再扫，所以同一个文件每次比对出的 DOI 都一样；
+  - **XMP**（Info 字典里没有 DOI 时的回落）：`xmp_text_from_pdf()` 先扫原始字节里的 XMP 包（`<x:xmpmeta` /
+    `<rdf:RDF`，分块读、上限 512KB），再解 Catalog 的 `/Metadata` 流（支持 Flate 压缩）；
+    `doi_from_xmp()` 按 `doi`（`prism:doi`/`pdfx:doi`/`crossmark:DOI` 等）> `identifier` > `description` > `url`
+    优先取，元素与属性两种写法都认，最后在整段 XMP 里兜底扫一遍（Elsevier/AIAA/ACM 等常只把 DOI 写在 XMP 里）；
+  - 扫描规则与服务端 `pdf_meta::scan_doi` 大致对齐（含「`10.3969/j. issn.…`」这种被空格折断的接续；
+    客户端额外把 `<>` 算作 DOI 字符、并把以折断点结尾或纯数字的续写段接上，服务端尚未同步）；
+  - 与服务端 `pdf_meta::doi_from_pdf_metadata` 同源（Info → XMP 的回落顺序一致）；**同一个值两边算出来一样**，
+    但字典里有多个 DOI 键时客户端可能和服务端不同 —— 服务端 `doi_from_info_dict` 按字典顺序取第一个命中
+    （`custom` 是无序 map，可能拿到刊级 DOI），客户端按上面的键名排序取。
 - 分组清单每组默认最多列 200 条，未列出的同样在编号序列里、确认后一样会上传；
 - 确认提示：`y` 全部上传、`s` 逐个挑选（每个文件问一次 `y/N`）、其他任意输入 = 取消且不上传任何文件；
   提示单独占一行、输入在下一行（避免半截提示在某些终端里看不见）；

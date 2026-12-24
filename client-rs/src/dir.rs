@@ -832,42 +832,329 @@ fn choose_uploads<'a>(candidates: &[&'a FilePlan], assume_yes: bool) -> Vec<&'a 
     }
 }
 
-// ==================== PDF Info → DOI（lopdf） ====================
+// ==================== PDF Info + XMP → DOI（lopdf） ====================
 
-/// 用 lopdf 只读文件结构与 Info 字典（不解析正文）拿 DOI
+/// 用 lopdf 只读文件结构，先从 Info 字典取 DOI，提不到再回落 **XMP 元数据**
 ///
-/// 与服务端 `extract_meta=light` 同源：出版商把 DOI 写进自定义 Info 键（`/doi`）很常见，
-/// 也可能混在 `/Subject`、`/Keywords` 里，所以整本字典的字符串值都扫一遍，
-/// 排序规则见 `best_doi_from_entries`。
-/// `Err` = 连结构都没读出来（损坏 / 加密），`Ok(None)` = 读到了但里面没有 DOI，
-/// 两种情况都退化成按文件哈希比对。
+/// 与服务端 `pdf_meta::doi_from_pdf_metadata` 同源（`extract_meta=light` 的唯一信息源）：
+/// - Info 字典：出版商会把 DOI 写进自定义 Info 键（`/doi`）或 `/Subject`、`/Keywords`，
+///   整本字典的字符串值都扫一遍，排序规则见 `best_doi_from_entries`；
+/// - XMP：Elsevier 等现代出版商经常**完全不写 Info 字典**，只把 `prism:doi` / `pdfx:doi` /
+///   `crossmark:DOI` / `dc:identifier` / `dc:description` 放在 Catalog 的 `/Metadata`（XMP）流里。
+///
+/// `Err` = 连结构都没读出来（损坏 / 加密）且 XMP 里也没拿到 DOI；
+/// `Ok(None)` = 读到了但两处都没有 DOI，两种情况都退化成按文件哈希比对。
 fn doi_from_pdf_info(path: &Path) -> Result<Option<String>> {
-    let meta = lopdf::Document::load_metadata(path)
-        .with_context(|| format!("无法解析 PDF: {}", path.display()))?;
-
-    // 标准字段已在 PdfMetadata 上拍平成 String，自定义键（`/doi` 这类）还在 custom 里
-    let mut entries: Vec<(String, String)> = Vec::new();
-    for (key, value) in [
-        ("Title", meta.title),
-        ("Author", meta.author),
-        ("Subject", meta.subject),
-        ("Keywords", meta.keywords),
-        ("Creator", meta.creator),
-        ("Producer", meta.producer),
-    ] {
-        if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
-            entries.push((key.to_string(), value));
+    let mut info_err: Option<anyhow::Error> = None;
+    match lopdf::Document::load_metadata(path) {
+        Ok(meta) => {
+            // 标准字段已在 PdfMetadata 上拍平成 String，自定义键（`/doi` 这类）还在 custom 里
+            let mut entries: Vec<(String, String)> = Vec::new();
+            for (key, value) in [
+                ("Title", meta.title),
+                ("Author", meta.author),
+                ("Subject", meta.subject),
+                ("Keywords", meta.keywords),
+                ("Creator", meta.creator),
+                ("Producer", meta.producer),
+            ] {
+                if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                    entries.push((key.to_string(), value));
+                }
+            }
+            for (key, value) in &meta.custom {
+                if let Some(text) = info_value_text(value) {
+                    if !text.trim().is_empty() {
+                        entries.push((String::from_utf8_lossy(key).to_string(), text));
+                    }
+                }
+            }
+            if let Some(doi) = best_doi_from_entries(entries) {
+                return Ok(Some(doi));
+            }
+        }
+        Err(e) => {
+            info_err = Some(anyhow::Error::new(e).context(format!("无法解析 PDF: {}", path.display())))
         }
     }
-    for (key, value) in &meta.custom {
-        if let Some(text) = info_value_text(value) {
-            if !text.trim().is_empty() {
-                entries.push((String::from_utf8_lossy(key).to_string(), text));
+
+    // Info 字典里没有 DOI（或连 Info 都读不出）→ 回落 XMP
+    if let Some(doi) = xmp_text_from_pdf(path).and_then(|xmp| doi_from_xmp(&xmp)) {
+        return Ok(Some(doi));
+    }
+    match info_err {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// 取 PDF 的 XMP 元数据文本（不抽正文）：先扫原始字节里的未压缩 XMP 包（快，
+/// 大多数文件 XMP 都不压缩），找不到再让 lopdf 解 `/Metadata` 流（支持 Flate 压缩的 XMP）。
+fn xmp_text_from_pdf(path: &Path) -> Option<String> {
+    raw_xmp_text(path).or_else(|| lopdf_xmp_text(path))
+}
+
+/// 从原始字节流里分块找 XMP 包（`<x:xmpmeta` / `<rdf:RDF`），收集到闭合标签，上限 512KB。
+/// 不整份读入内存（与服务端 `pdf_meta::raw_xmp_text` 同一套逻辑）。
+fn raw_xmp_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+
+    const CHUNK: usize = 64 * 1024;
+    const MAX_XMP: usize = 512 * 1024;
+    const OVERLAP: usize = 32;
+    let starts: [&[u8]; 2] = [b"<x:xmpmeta", b"<rdf:RDF"];
+    let ends: [&[u8]; 2] = [b"</x:xmpmeta>", b"</rdf:RDF>"];
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut pending: Vec<u8> = Vec::new();
+    let mut collecting = false;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let mut chunk = vec![0u8; CHUNK];
+        let n = reader.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        pending.extend_from_slice(&chunk[..n]);
+
+        if collecting {
+            out.extend_from_slice(&pending);
+            pending.clear();
+            if let Some(end_pos) = ends
+                .iter()
+                .filter_map(|e| find_bytes(&out, e).map(|p| p + e.len()))
+                .min()
+            {
+                out.truncate(end_pos);
+                return Some(String::from_utf8_lossy(&out).to_string());
+            }
+            if out.len() > MAX_XMP {
+                return None;
+            }
+        } else if let Some((pos, _marker)) = starts
+            .iter()
+            .filter_map(|s| find_bytes(&pending, s).map(|p| (p, *s)))
+            .min_by_key(|(p, _)| *p)
+        {
+            out.clear();
+            out.extend_from_slice(&pending[pos..]);
+            pending.clear();
+            collecting = true;
+            if let Some(end_pos) = ends
+                .iter()
+                .filter_map(|e| find_bytes(&out, e).map(|p| p + e.len()))
+                .min()
+            {
+                out.truncate(end_pos);
+                return Some(String::from_utf8_lossy(&out).to_string());
+            }
+        } else if pending.len() > OVERLAP {
+            let keep_from = pending.len() - OVERLAP;
+            pending.drain(..keep_from);
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// 让 lopdf 解析 Catalog 的 `/Metadata`（XMP）流并解码（可处理 Flate 压缩的 XMP）。
+fn lopdf_xmp_text(path: &Path) -> Option<String> {
+    let doc = lopdf::Document::load(path).ok()?;
+    let catalog = doc.catalog().ok()?;
+    let obj = catalog.get_deref(b"Metadata", &doc).ok()?;
+    let stream = match obj {
+        lopdf::Object::Stream(s) => s,
+        _ => return None,
+    };
+    let bytes = stream
+        .decompressed_content_with_limit(512 * 1024)
+        .or_else(|_| stream.decompressed_content())
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    if text.contains("xmpmeta") || text.contains("rdf:RDF") {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+/// 从 XMP XML 里取 DOI：优先显式字段（任意命名空间的 `doi` / `identifier` /
+/// `description` / `url`，元素与属性两种写法都认），最后才在整段 XMP 里兜底扫一遍。
+fn doi_from_xmp(xmp: &str) -> Option<String> {
+    for wanted in ["doi", "identifier", "description", "url"] {
+        for value in xmp_values_for_local(xmp, wanted) {
+            let value = unescape_xml(&value);
+            if let Some(doi) = find_doi_in(&value) {
+                return Some(doi);
             }
         }
     }
+    find_doi_in(xmp)
+}
 
-    Ok(best_doi_from_entries(entries))
+/// 提取 XMP 里指定本地名的元素值与属性值（命名空间前缀任意，大小写不敏感）
+fn xmp_values_for_local(xml: &str, local: &str) -> Vec<String> {
+    fn is_name_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || "-_.:".contains(c)
+    }
+    let lower = xml.to_ascii_lowercase();
+    let want = local.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = Vec::new();
+
+    // 1) 元素形式：<prism:doi>10.…</prism:doi>（值里可嵌套 <rdf:li>）
+    let mut i = 0usize;
+    while let Some(rel) = lower[i..].find('<') {
+        let start = i + rel;
+        let after_lt = start + 1;
+        if matches!(bytes.get(after_lt), Some(b'/') | Some(b'!') | Some(b'?') | None) {
+            i = after_lt;
+            continue;
+        }
+        let mut name_end = after_lt;
+        while name_end < bytes.len() && is_name_char(bytes[name_end] as char) {
+            name_end += 1;
+        }
+        let qname = &lower[after_lt..name_end];
+        let lname = qname.rsplit(':').next().unwrap_or(qname);
+        if lname != want {
+            i = after_lt;
+            continue;
+        }
+        let Some(gt_rel) = lower[name_end..].find('>') else {
+            break;
+        };
+        let content_start = name_end + gt_rel + 1;
+        // 找闭合标签 </…:local>
+        let mut j = content_start;
+        let mut close = None;
+        while let Some(crel) = lower[j..].find("</") {
+            let cstart = j + crel;
+            let mut cn = cstart + 2;
+            while cn < bytes.len() && is_name_char(bytes[cn] as char) {
+                cn += 1;
+            }
+            let cname = &lower[cstart + 2..cn];
+            let cl = cname.rsplit(':').next().unwrap_or(cname);
+            let next = cn.max(cstart + 2);
+            if cl == want {
+                if let Some(gt) = lower[cn..].find('>') {
+                    close = Some((cstart, cn + gt + 1));
+                    break;
+                }
+            }
+            j = next;
+        }
+        match close {
+            Some((cstart, after_close)) => {
+                out.push(xml[content_start..cstart].to_string());
+                i = after_close;
+            }
+            None => break,
+        }
+    }
+
+    // 2) 属性形式：prism:doi="10.…" / doi='10.…'（前一个字符必须是空白、`<` 或（带前缀时的）`:`）
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&want) {
+        let pos = from + rel;
+        from = pos + want.len();
+        let boundary_ok = if pos == 0 {
+            true
+        } else {
+            let prev = bytes[pos - 1];
+            if prev == b':' {
+                let mut k = pos - 1;
+                while k > 0 && is_name_char(bytes[k - 1] as char) {
+                    k -= 1;
+                }
+                k < pos - 1 && (k == 0 || bytes[k - 1].is_ascii_whitespace() || bytes[k - 1] == b'<')
+            } else {
+                prev.is_ascii_whitespace() || prev == b'<'
+            }
+        };
+        if !boundary_ok {
+            continue;
+        }
+        let mut p = pos + want.len();
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b'=') {
+            continue;
+        }
+        p += 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let quote = match bytes.get(p) {
+            Some(&q) if q == b'"' || q == b'\'' => q,
+            _ => continue,
+        };
+        let val_start = p + 1;
+        if let Some(len) = bytes[val_start..].iter().position(|&c| c == quote) {
+            out.push(xml[val_start..val_start + len].to_string());
+            from = val_start + len + 1;
+        }
+    }
+    out
+}
+
+/// 还原 XML 实体（`&amp;` `&#x2013;` 等）—— XMP 里的 DOI 常带转义
+fn unescape_xml(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let semi = match tail.find(';') {
+            Some(p) if p <= 10 => p,
+            _ => {
+                out.push('&');
+                rest = &tail[1..];
+                continue;
+            }
+        };
+        let entity = &tail[1..semi];
+        let ch = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => {
+                if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = entity.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+        };
+        match ch {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// 按「键名可信度 → 键名」排序后逐个扫描，取第一个像 DOI 的值
@@ -994,6 +1281,11 @@ fn find_doi_in(text: &str) -> Option<String> {
         let suffix_start = idx + 1;
         let mut end = suffix_start;
         while end < bytes.len() && is_doi_char(bytes[end] as char) {
+            // `<` 后紧跟 `/` 是标签闭合（XMP 里 `10.x/abc</prism:doi>`），
+            // 不能当成旧式 SICI DOI 里的 `<1::AID…>`
+            if bytes[end] == b'<' && bytes.get(end + 1).copied() == Some(b'/') {
+                break;
+            }
             end += 1;
         }
         if end == suffix_start {
@@ -1130,5 +1422,43 @@ mod doi_tests {
             best_doi_from_entries(entries.into_iter().rev().collect()).as_deref(),
             Some("10.1000/real-doi")
         );
+    }
+
+    #[test]
+    fn xmp_doi_prefers_doi_element() {
+        // Elsevier 样本：Info 字典里没 DOI，XMP 的 prism:doi / dc:description 里有
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:prism="http://prismstandard.org/namespaces/basic/3.0/">
+<rdf:Description rdf:about="">
+<dc:description>Automatica, 75 (2017) 75-76. doi:10.1016/j.automatica.2016.09.036</dc:description>
+<prism:doi>10.1016/j.automatica.2016.09.036</prism:doi>
+<prism:url>https://doi.org/10.1016/j.automatica.2016.09.036</prism:url>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        assert_eq!(
+            doi_from_xmp(xmp).as_deref(),
+            Some("10.1016/j.automatica.2016.09.036")
+        );
+    }
+
+    #[test]
+    fn xmp_doi_reads_attribute_form_and_rdf_li() {
+        // 属性写法 + dc:identifier 里的 rdf:Bag/rdf:li（ACM / AIAA 常见）
+        let xmp = r#"<rdf:RDF><rdf:Description pdfx:doi="10.2514/1.G009891">
+<dc:identifier><rdf:Bag><rdf:li>doi:10.1145/3423211.3425680</rdf:li></rdf:Bag></dc:identifier>
+</rdf:Description></rdf:RDF>"#;
+        assert_eq!(doi_from_xmp(xmp).as_deref(), Some("10.2514/1.G009891"));
+        let xmp2 = r#"<rdf:RDF><rdf:Description>
+<dc:identifier><rdf:Bag><rdf:li>doi:10.1145/3423211.3425680</rdf:li></rdf:Bag></dc:identifier>
+</rdf:Description></rdf:RDF>"#;
+        assert_eq!(doi_from_xmp(xmp2).as_deref(), Some("10.1145/3423211.3425680"));
+    }
+
+    #[test]
+    fn xmp_doi_unescapes_entities_and_falls_back_to_raw_scan() {
+        let xmp = r#"<rdf:RDF><rdf:Description><dc:description>doi:&#x31;0.1000/abc&amp;x</dc:description></rdf:Description></rdf:RDF>"#;
+        assert_eq!(doi_from_xmp(xmp).as_deref(), Some("10.1000/abc"));
+        // 没有显式字段时整段兑底扫
+        let xmp2 = r#"<rdf:RDF><rdf:Description><xap:Label>10.1000/raw-scan</xap:Label></rdf:Description></rdf:RDF>"#;
+        assert_eq!(doi_from_xmp(xmp2).as_deref(), Some("10.1000/raw-scan"));
     }
 }
