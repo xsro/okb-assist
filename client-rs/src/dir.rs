@@ -41,6 +41,15 @@ pub(crate) struct DirArgs {
     #[arg(long)]
     process: bool,
 
+    /// 提不到 DOI 的文件直接跳过（不按文件哈希比对、不上传、不移动）
+    #[arg(long)]
+    skip_no_doi: bool,
+
+    /// 处理后（库中已有 / 上传成功）把文件移动到这个目录（同名自动加序号后缀）；
+    /// 提不到 DOI / 比对失败 / 上传失败的文件留在原处。递归扫描时会跳过该目录本身
+    #[arg(long, value_name = "DIR")]
+    move_to: Option<PathBuf>,
+
     #[command(flatten)]
     interval: UploadIntervalArgs,
 }
@@ -48,18 +57,29 @@ pub(crate) struct DirArgs {
 // ==================== 子命令: dir ====================
 
 /// 扫描目录，收集 PDF 文件列表
-fn scan_pdfs(dir: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
+///
+/// `exclude`（`--move-to` 目标目录）在递归扫描时整棵跳过，避免归档后的文件被再次扫到。
+fn scan_pdfs(dir: &Path, recursive: bool, exclude: Option<&Path>) -> Result<Vec<PathBuf>> {
     let mut pdfs = Vec::new();
 
     if !dir.is_dir() {
         bail!("目录不存在: {}", dir.display());
     }
 
+    let exclude_canon = exclude.and_then(|p| std::fs::canonicalize(p).ok());
     let walker = if recursive {
         WalkDir::new(dir)
             .follow_links(true)
             .into_iter()
             .filter_entry(|e| {
+                // 跳过归档目标目录
+                if let Some(ex) = &exclude_canon {
+                    if e.path().is_dir()
+                        && std::fs::canonicalize(e.path()).ok().as_deref() == Some(ex.as_path())
+                    {
+                        return false;
+                    }
+                }
                 // 跳过隐藏目录和常见非文献目录
                 let name = e.file_name().to_string_lossy();
                 if e.depth() > 0 && e.file_type().is_dir() {
@@ -134,7 +154,7 @@ pub(crate) async fn run_dir(args: &DirArgs) -> Result<()> {
     println!();
 
     // 1. 扫描 PDF
-    let all_pdfs = scan_pdfs(Path::new(&args.dir), args.recursive)?;
+    let all_pdfs = scan_pdfs(Path::new(&args.dir), args.recursive, args.move_to.as_deref())?;
     let total = all_pdfs.len();
     if total == 0 {
         println!("目录中没有找到 PDF 文件。");
@@ -165,7 +185,15 @@ pub(crate) async fn run_dir(args: &DirArgs) -> Result<()> {
     let analyze_started = Instant::now();
     let mut plans: Vec<FilePlan> = Vec::with_capacity(total);
     for (i, path) in all_pdfs.iter().enumerate() {
-        let plan = analyze_file(&client, &base_url, &token, &server_index, path).await;
+        let plan = analyze_file(
+            &client,
+            &base_url,
+            &token,
+            &server_index,
+            path,
+            args.skip_no_doi,
+        )
+        .await;
         println!("  [{}/{}] {}", i + 1, total, plan.summary());
         plans.push(plan);
     }
@@ -175,18 +203,45 @@ pub(crate) async fn run_dir(args: &DirArgs) -> Result<()> {
 
     // 4. 打印待上传清单（编号即后面的上传顺序），等用户确认
     let candidates = print_plan(&plans);
-    if candidates.is_empty() {
-        println!("没有需要上传的文件。");
-        return Ok(());
-    }
     if args.dry_run {
         println!("试运行：以上清单不会上传。");
+        return Ok(());
+    }
+
+    // 4.5 库中已有（Exists）的文件：按 `--move-to` 直接归档，不上传
+    let mut moved = 0usize;
+    let mut move_failed = 0usize;
+    if let Some(dest) = args.move_to.as_deref() {
+        for plan in plans.iter() {
+            if matches!(&plan.action, Action::Exists(..)) {
+                match move_into_dir(&plan.path, dest) {
+                    Ok(target) => {
+                        moved += 1;
+                        println!("  已归档（库中已有）: {} -> {}", plan.path.display(), target.display());
+                    }
+                    Err(e) => {
+                        move_failed += 1;
+                        println!("  ⚠ 移动失败: {} —— {:#}", plan.path.display(), e);
+                    }
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        println!("没有需要上传的文件。");
+        if args.move_to.is_some() {
+            println!("已移动 {} 个文件，移动失败 {} 个。", moved, move_failed);
+        }
         return Ok(());
     }
 
     let selected = choose_uploads(&candidates, args.interval.yes);
     if selected.is_empty() {
         println!("已取消，未上传任何文件。");
+        if args.move_to.is_some() {
+            println!("已移动 {} 个文件，移动失败 {} 个。", moved, move_failed);
+        }
         return Ok(());
     }
 
@@ -250,6 +305,19 @@ pub(crate) async fn run_dir(args: &DirArgs) -> Result<()> {
                 if process && api_trigger_pipeline(&client, &base_url, result.id, &token).await {
                     println!("        -> 已触发流水线");
                 }
+                // 归档：上传成功（新建 / 补入 / 服务端已有同内容）才移动
+                if let Some(dest) = args.move_to.as_deref() {
+                    match move_into_dir(&plan.path, dest) {
+                        Ok(target) => {
+                            moved += 1;
+                            println!("        -> 已移动: {}", target.display());
+                        }
+                        Err(e) => {
+                            move_failed += 1;
+                            println!("        ⚠ 移动失败: {:#}", e);
+                        }
+                    }
+                }
             }
             UploadOutcome::Duplicate {
                 kind,
@@ -267,6 +335,19 @@ pub(crate) async fn run_dir(args: &DirArgs) -> Result<()> {
                         existing_id
                     );
                     duplicated += 1;
+                    // 库里确实已有该 DOI 且带 PDF → 与 Exists 同样归档
+                    if let Some(dest) = args.move_to.as_deref() {
+                        match move_into_dir(&plan.path, dest) {
+                            Ok(target) => {
+                                moved += 1;
+                                println!("        -> 已移动: {}", target.display());
+                            }
+                            Err(e) => {
+                                move_failed += 1;
+                                println!("        ⚠ 移动失败: {:#}", e);
+                            }
+                        }
+                    }
                     continue;
                 }
                 println!("        被服务端去重拦下");
@@ -290,6 +371,22 @@ pub(crate) async fn run_dir(args: &DirArgs) -> Result<()> {
                     println!("        处理: 用 zotero 子命令的 --dup-doi-action hash 可改走「比对哈希、不同则覆盖已有 PDF」的路子");
                 }
                 duplicated += 1;
+                // 按 DOI 去重命中的（包括本次运行里前面刚传上去的同 DOI 重复文件）：
+                // 该 DOI 已在库里，与 Exists 同样归档；按哈希命中的留在原处供人工核对
+                if kind == "doi" {
+                    if let Some(dest) = args.move_to.as_deref() {
+                        match move_into_dir(&plan.path, dest) {
+                            Ok(target) => {
+                                moved += 1;
+                                println!("        -> 该 DOI 已在库中，已移动: {}", target.display());
+                            }
+                            Err(e) => {
+                                move_failed += 1;
+                                println!("        ⚠ 移动失败: {:#}", e);
+                            }
+                        }
+                    }
+                }
             }
             UploadOutcome::Failed => {
                 println!("        失败");
@@ -314,10 +411,53 @@ pub(crate) async fn run_dir(args: &DirArgs) -> Result<()> {
         println!("未能比对:   {}", blocked);
     }
     println!("失败:         {}", failed);
+    if args.move_to.is_some() {
+        println!("已移动:       {}", moved);
+        if move_failed > 0 {
+            println!("移动失败:     {}", move_failed);
+        }
+    }
     println!("用时:         {}", format_duration(loop_started.elapsed()));
     println!("==================================================");
 
     Ok(())
+}
+
+/// 把 `src` 移动到 `dest_dir`（自动建目录；同名已存在时加 ` (n)` 后缀）。
+/// 跨盘（rename 报错）退化为先复制再删除。返回最终落盘路径。
+fn move_into_dir(src: &Path, dest_dir: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("无法创建目录: {}", dest_dir.display()))?;
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("路径没有文件名: {}", src.display()))?;
+    let name = file_name.to_string_lossy().to_string();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name.as_str(), ""),
+    };
+    let mut target = dest_dir.join(&name);
+    if target == src {
+        return Ok(target);
+    }
+    let mut n = 1usize;
+    while target.exists() {
+        target = dest_dir.join(format!("{} ({}){}", stem, n, ext));
+        n += 1;
+    }
+    match std::fs::rename(src, &target) {
+        Ok(()) => Ok(target),
+        Err(_) => {
+            // 跨盘移动：复制到目标后再删源文件
+            std::fs::copy(src, &target)
+                .with_context(|| format!("复制失败: {} -> {}", src.display(), target.display()))?;
+            if let Err(e) = std::fs::remove_file(src) {
+                let _ = std::fs::remove_file(&target);
+                return Err(e).with_context(|| format!("删除源文件失败: {}", src.display()));
+            }
+            Ok(target)
+        }
+    }
 }
 
 // ==================== 比对计划 ====================
@@ -345,6 +485,8 @@ enum Action {
     Exists(&'static str, String),
     /// 比对没做成（文件读不了 / 请求失败），本次不动它
     Blocked(String),
+    /// 提不到 DOI 且指定了 `--skip-no-doi`：不比对、不上传、不移动
+    SkipNoDoi,
 }
 
 /// 清单分组（决定编号顺序）
@@ -383,6 +525,7 @@ impl FilePlan {
             }
             Action::Exists(kind, detail) => format!("跳过（{}：{}）", kind, detail),
             Action::Blocked(why) => format!("未比对：{}", why),
+            Action::SkipNoDoi => "提不到 DOI · 跳过".to_string(),
         };
         match &self.note {
             Some(note) => format!("{} → {} · {}", line, verdict, note),
@@ -426,6 +569,7 @@ async fn analyze_file(
     token: &Option<String>,
     index: &Option<ServerIndex>,
     path: &Path,
+    skip_no_doi: bool,
 ) -> FilePlan {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let (doi, note) = match extract_doi_async(path.to_path_buf()).await {
@@ -436,6 +580,16 @@ async fn analyze_file(
             Some(format!("Info 字典读不出（按哈希比对）: {:#}", e)),
         ),
     };
+    if doi.is_none() && skip_no_doi {
+        return FilePlan {
+            path: path.to_path_buf(),
+            size,
+            doi: None,
+            hash: None,
+            action: Action::SkipNoDoi,
+            note,
+        };
+    }
 
     // 有 DOI 就以 DOI 为准：库里没有该 DOI，或有该 DOI 但条目没有 PDF，才需要传
     if let Some(doi) = doi.as_ref() {
@@ -558,14 +712,27 @@ fn print_plan(plans: &[FilePlan]) -> Vec<&FilePlan> {
         .filter(|p| matches!(&p.action, Action::Blocked(_)))
         .collect();
     let no_doi = plans.iter().filter(|p| p.doi.is_none()).count();
+    let skipped_no_doi = plans
+        .iter()
+        .filter(|p| matches!(p.action, Action::SkipNoDoi))
+        .count();
 
     println!("==================================================");
-    println!(
-        "比对结果：{} 个文件，{} 个需要上传（{} 个提取不到 DOI，改按文件哈希比对）",
-        plans.len(),
-        upload.len(),
-        no_doi
-    );
+    if skipped_no_doi > 0 {
+        println!(
+            "比对结果：{} 个文件，{} 个需要上传（{} 个提取不到 DOI 已跳过）",
+            plans.len(),
+            upload.len(),
+            skipped_no_doi
+        );
+    } else {
+        println!(
+            "比对结果：{} 个文件，{} 个需要上传（{} 个提取不到 DOI，改按文件哈希比对）",
+            plans.len(),
+            upload.len(),
+            no_doi
+        );
+    }
     println!();
 
     let groups = [
@@ -752,9 +919,10 @@ fn info_value_text(value: &lopdf::Object) -> Option<String> {
     }
 }
 
-/// DOI 允许的字符集（与服务端 `pdf_meta::is_doi_char` 一致）
+/// DOI 允许的字符集（与服务端 `pdf_meta::is_doi_char` 对齐，额外包含旧式 Wiley SICI DOI
+/// 里的 `<` `>`：`10.1002/(SICI)(1997)5:1<1::AID-NT1>3.0.CO;2-8`）
 fn is_doi_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "-._;()/:".contains(c)
+    c.is_ascii_alphanumeric() || "-._;()/:<>".contains(c)
 }
 
 /// 是否停在 DOI 常见的「折断点」上（`.` `/` `-` `_`）
@@ -781,8 +949,15 @@ fn extend_doi_over_space(matched: &str, rest: &str) -> String {
         if token.is_empty() {
             break;
         }
-        let doi_ish =
-            token.matches('.').count() >= 2 || token.contains('-') || token.contains('/');
+        // 段末以折断点结尾（如 `issn.`）或整段是纯数字（`05.` 后面的 `013`）也算续写：
+        // 中文期刊的 `/Subject` 常写成 `doi:10.3969/j. issn. 1009-086x. 2022. 05. 013`，
+        // 只认「≥2 个点 / 含 - / 含 /」会把 `issn.` 判成正文而停在半截 `10.3969/j`。
+        // 句末句号后的普通英文词（`In` / `Then`）两样都不满足，不会被粘进来。
+        let doi_ish = token.matches('.').count() >= 2
+            || token.contains('-')
+            || token.contains('/')
+            || token.ends_with('.')
+            || token.chars().all(|c| c.is_ascii_digit());
         if !doi_ish {
             break;
         }
@@ -870,6 +1045,25 @@ mod doi_tests {
         assert_eq!(
             find_doi_in("10.3969/j. issn.1007-130X.2024.12.001").as_deref(),
             Some("10.3969/j.issn.1007-130X.2024.12.001")
+        );
+    }
+
+    #[test]
+    fn rejoins_fully_space_split_doi_with_period_tokens() {
+        // 中文期刊 `/Subject`：`doi:10.3969/j. issn. 1009-086x. 2022. 05. 013`
+        // 旧实现只认「≥2 个点 / 含 - / 含 /」，于是停在半截 `10.3969/j`
+        assert_eq!(
+            find_doi_in("doi:10.3969/j. issn. 1009-086x. 2022. 05. 013").as_deref(),
+            Some("10.3969/j.issn.1009-086x.2022.05.013")
+        );
+    }
+
+    #[test]
+    fn keeps_angle_brackets_in_legacy_wiley_sici_doi() {
+        // WPS 导出的旧式 Wiley DOI 带 `<` `>`，旧实现断在 `<` 前只剩 `10.1002/(SICI)(1997)5:1`
+        assert_eq!(
+            find_doi_in("10.1002/(SICI)(1997)5:1<1::AID-NT1>3.0.CO;2-8").as_deref(),
+            Some("10.1002/(SICI)(1997)5:1<1::AID-NT1>3.0.CO;2-8")
         );
     }
 
