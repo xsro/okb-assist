@@ -75,14 +75,21 @@ pub async fn extract_pdf_metadata_from_path_async(
 ///
 /// 两处都只需要结构读取 —— 比启发式抽取便宜得多（后者 `mutool draw -F text` 会把整份正文过一遍）。
 pub fn doi_from_pdf_metadata(path: &Path) -> Option<String> {
-    let info_text = match crate::services::pdf_engine::active() {
+    match crate::services::pdf_engine::active() {
         #[cfg(feature = "mupdf")]
-        crate::services::pdf_engine::PdfEngine::Mupdf => info_dict_text_mupdf(path),
-        _ => mutool_show(path, &["trailer.Info"]),
-    };
-    if let Some(text) = info_text {
-        if let Some(doi) = doi_from_metadata_text(&text) {
-            return Some(doi);
+        crate::services::pdf_engine::PdfEngine::Mupdf => {
+            if let Some(text) = info_dict_text_mupdf(path) {
+                if let Some(doi) = doi_from_metadata_text(&text) {
+                    return Some(doi);
+                }
+            }
+        }
+        _ => {
+            if let Some(out) = mutool_show(path, &["trailer.Info"]) {
+                if let Some(doi) = doi_from_mutool_info(&out) {
+                    return Some(doi);
+                }
+            }
         }
     }
     xmp_text(path).and_then(|xmp| doi_from_xmp(&xmp))
@@ -94,6 +101,29 @@ pub async fn doi_from_pdf_metadata_async(path: String) -> Option<String> {
         .await
         .ok()
         .flatten()
+}
+
+/// 解析 `mutool show trailer.Info` 的输出并提取 DOI。
+///
+/// mutool 输出的是 PDF 语法：字面量字符串里的括号/反斜杠会写成 `\(` `\)` `\\`，
+/// 直接对原始输出跑 `scan_doi` 会停在反斜杠处 —— 例如
+/// `(10.1016/S0947-3580\(96\)70038-9)` 被截成 `10.1016/S0947-3580`，
+/// 导致上传去重比不中库里完整的 DOI（最后新建重复记录而不是补入缺 PDF 的旧条目）。
+/// 所以先走与元信息报告相同的 PDF 字典解析（内部会反转义）再扫。
+fn doi_from_mutool_info(output: &str) -> Option<String> {
+    let entries = parse_pdf_dict_entries(output);
+    if !entries.is_empty() {
+        let joined = entries
+            .iter()
+            .map(|(k, v)| format!("{} {}", k, v))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(doi) = doi_from_metadata_text(&joined) {
+            return Some(doi);
+        }
+    }
+    // 输出不是预期的字典格式时退回原始文本，保持旧行为
+    doi_from_metadata_text(output)
 }
 
 /// 从任意元数据文本里认 DOI：先按 DOI 文本扫；arXiv 的 PDF 只给 `/arXivID`
@@ -3471,6 +3501,16 @@ fn parse_year_from_date(date_str: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_doi_with_escaped_parentheses_is_not_truncated() {
+        // mutool show trailer.Info 对括号做了 PDF 转义，不能直接对原始输出跑 scan_doi
+        let out = "26 0 obj\n<<\n  /doi (10.1016/S0947-3580\\(96\\)70038-9)\n  /Subject (European Journal of Control, 2 \\(1996\\) 144-151. doi:10.1016/S0947-3580\\(96\\)70038-9)\n>>\nendobj\n";
+        assert_eq!(
+            doi_from_mutool_info(out).as_deref(),
+            Some("10.1016/S0947-3580(96)70038-9")
+        );
+    }
 
     #[test]
     fn scan_doi_rejoins_line_wrapped_doi() {
