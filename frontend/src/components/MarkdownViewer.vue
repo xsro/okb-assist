@@ -692,6 +692,11 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.markdown-viewer {
+  /* 长标识符和行内代码只在放不下时折行，避免撑宽阅读页或被编辑预览裁掉。 */
+  overflow-wrap: anywhere;
+}
+
 .markdown-viewer :deep(img) {
   display: block;
   margin: 12px auto;
