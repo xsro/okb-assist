@@ -832,6 +832,7 @@ pub(crate) fn mime_for_path(path: &std::path::Path) -> &'static str {
         "js" | "mjs" => "application/javascript",
         "css" => "text/css; charset=utf-8",
         "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -967,7 +968,8 @@ impl<B> OnResponse<B> for ResponseLog {
 pub(crate) fn cache_control_for(path: &std::path::Path) -> &'static str {
     let basename = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    if basename == "index.html" || ext.is_empty() {
+    // 安装元数据与 Service Worker 不带内容哈希，部署后必须重新验证。
+    if matches!(basename, "index.html" | "sw.js") || ext == "webmanifest" || ext.is_empty() {
         return "no-cache, must-revalidate";
     }
     match ext.as_str() {

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#1e293b">
+  <title>暂时离线 · OKB-Assist</title>
+  <style>
+    :root { font: 100%/1.6 system-ui, sans-serif; color: #1e293b; background: #f8fafc; }
+    body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; }
+    main { box-sizing: border-box; width: min(calc(100% - 2rem), 30rem); padding: clamp(1.25rem, 5vw, 2rem);
+      border: 1px solid #cbd5e1; border-radius: 1rem; background: #fff; }
+    h1 { margin: .25rem 0; font-size: 1.6rem; }
+    p { margin: .5rem 0 1.25rem; }
+    .brand { color: #475569; font-weight: 600; }
+    button { min-height: 44px; padding: .5rem 1rem; border: 0; border-radius: .5rem;
+      color: #fff; background: #1e293b; font: inherit; cursor: pointer; }
+    button:focus-visible { outline: 2px solid #0369a1; outline-offset: 3px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="brand">OKB-Assist</div>
+    <h1>暂时无法连接文献库</h1>
+    <p>请检查网络连接，或确认文献库服务正在运行。文献和网盘文件无法离线访问。</p>
+    <button type="button" onclick="window.location.reload()">重新连接</button>
+  </main>
+</body>
+</html>

@@ -133,6 +133,12 @@ pnpm run dev
 # 访问 http://localhost:5173/assist/
 ```
 
+### 安装为应用（PWA）
+
+打开生产构建的 `/assist/` 页面：桌面 Chrome / Edge 可从地址栏或浏览器菜单安装；Android Chrome 可在菜单中选择「安装应用」或「添加到主屏幕」；iPhone / iPad 可在 Safari 的分享菜单中选择「添加到主屏幕」。
+
+部署时需要 **HTTPS**；本机测试可用 `http://localhost`。手机访问服务器的局域网 IP 时，普通 HTTP 不会启用 Service Worker。首次在线打开后，网络断开时重新访问页面会看到离线提示；文献、网盘、登录与其他业务功能仍需要连接后端。PWA 不会把业务数据保存到离线缓存。
+
 ## TODO
 
 程序虽然包含部分向量数据库相关的语义搜索功能，但是由于我觉得可能用处不大，所以没有测试。

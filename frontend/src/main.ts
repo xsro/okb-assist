@@ -64,3 +64,14 @@ window.addEventListener('error', errorHandler)
 // ── 挂载应用 ────────────────────────────────────────────
 
 app.mount('#app')
+
+// 仅在生产构建注册，避免 Service Worker 干扰 Vite 开发服务器。
+if (import.meta.env.PROD && 'serviceWorker' in navigator && window.isSecureContext) {
+  const registerServiceWorker = () => {
+    void navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch((error) => {
+      console.warn('无法注册离线支持', error)
+    })
+  }
+  if (document.readyState === 'complete') registerServiceWorker()
+  else window.addEventListener('load', registerServiceWorker, { once: true })
+}
