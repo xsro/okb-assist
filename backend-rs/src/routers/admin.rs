@@ -78,6 +78,7 @@ pub fn router() -> axum::Router<()> {
 }
 
 async fn dedup(
+    Extension(settings): Extension<Arc<Settings>>,
     Extension(role): Extension<auth::Role>,
     Extension(db): Extension<Arc<Database>>,
 ) -> Json<Value> {
@@ -109,6 +110,10 @@ async fn dedup(
         // 保留第一个（最小 id），删除其余
         let keep_id = docs[0].0;
         for (del_id, _) in &docs[1..] {
+            let Ok(_tex_guard) = super::tex::remove(&settings, *del_id).await else {
+                tracing::warn!("无法清理文献 {} 的 TeX 源码，跳过去重", del_id);
+                continue;
+            };
             // 删除 Qdrant 向量
             if let Ok(adapter) = get_vector_db(None) {
                 let _ = adapter.delete_document(0, *del_id).await;

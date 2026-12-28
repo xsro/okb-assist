@@ -243,6 +243,30 @@ impl McpServer {
             }),
         ];
 
+        for (name, description) in [
+            ("get_source_info", "Check for saved arXiv TeX and get source ID, main file, warnings and readable file names."),
+            ("list_source_files", "List readable raw TeX project paths for read_source and grep_source."),
+            ("read_source", "Read cleaned merged arXiv TeX by default. Use path for raw source, or artifact for macro definitions or source map (map entries use 1-based line numbers)."),
+            ("grep_source", "Find literal case-sensitive text in cleaned TeX or one raw file. Returns up to 100 matches with 0-based lines."),
+        ] {
+            let mut props = json!({"id":{"type":"integer"}});
+            let mut required = vec!["id"];
+            if matches!(name, "read_source" | "grep_source") {
+                props["path"] = json!({"type":"string","description":"Raw project path from list_source_files; omit for cleaned TeX."});
+                props["line_start"] = json!({"type":"integer","minimum":0,"default":0});
+                props["line_count"] = json!({"type":"integer","minimum":1,"maximum":2000});
+                if name == "grep_source" {
+                    props["query"] = json!({"type":"string"});
+                    required.push("query");
+                } else {
+                    props["artifact"] = json!({"type":"string","enum":["clean","macros","sourcemap"]});
+                }
+            }
+            tools.push(json!({"name":name,"description":description,"inputSchema":{
+                "type":"object","properties":props,"required":required
+            }}));
+        }
+
         // 上传工具：admin / view-upload 可见（与 HTTP 上传端点权限一致）
         if self.can_upload() {
             tools.extend(Self::upload_tools());
@@ -473,6 +497,23 @@ impl McpServer {
             "search_info" => {
                 let _query = check_required_str!("query");
                 self.tool_search_info(args).await
+            }
+            "get_source_info" | "list_source_files" | "read_source" | "grep_source" => {
+                let id = check_required_id!();
+                let opts = if matches!(name, "read_source" | "grep_source") {
+                    if name == "grep_source" { let _ = check_required_str!("query"); }
+                    match serde_json::from_value(args.clone()) {
+                        Ok(opts) => Some(opts),
+                        Err(e) => return json!({"isError":true,"content":[{"type":"text","text":e.to_string()}]}),
+                    }
+                } else { None };
+                match crate::routers::tex::inspect(&self.db, &self.settings, id, opts).await {
+                    Ok(result) if name == "list_source_files" => json!({
+                        "exists":result.0["exists"], "files":result.0["manifest"]["files"]
+                    }).to_string(),
+                    Ok(result) => result.0.to_string(),
+                    Err((_, err)) => return json!({"isError":true,"content":[{"type":"text","text":err.0.to_string()}]}),
+                }
             }
             "read_markdown" => {
                 let _id = check_required_id!();

@@ -216,12 +216,13 @@
       </div>
     </div>
 
-    <!-- PDF 元信息 / Crossref / 引用条目（懒加载折叠区，仅登录可见） -->
+    <!-- 文献相关面板（懒加载，仅登录可见） -->
     <div class="section extras-section" v-if="!isGuest && doc">
       <DocumentMentions :key="doc.id" :doc-id="doc.id" />
       <DocumentPdfInfoPanel :doc-id="doc.id" />
       <DocumentCrossrefPanel :doc-id="doc.id" />
       <DocumentCitationPanel :doc-id="doc.id" />
+      <DocumentTexPanel :key="`tex-${doc.id}`" :doc-id="doc.id" />
     </div>
 
     <!-- 摘要（基础列 = PDF 主要语言；其他语言来自 i18n） -->
@@ -270,6 +271,7 @@ import DocumentPdfInfoPanel from '@/components/detail/DocumentPdfInfoPanel.vue'
 import InlinePdfViewer from '@/components/InlinePdfViewer.vue'
 import DocumentCrossrefPanel from '@/components/detail/DocumentCrossrefPanel.vue'
 import DocumentCitationPanel from '@/components/detail/DocumentCitationPanel.vue'
+import DocumentTexPanel from '@/components/detail/DocumentTexPanel.vue'
 import type { Document, PublicDocument } from '@/types/document'
 
 const route = useRoute()

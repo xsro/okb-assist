@@ -264,6 +264,7 @@ pub fn default_system() -> serde_json::Value {
         "static_dirs": [],
         "markdown_path": "data/markdowns/{id}.md",
         "info_path": "data/markdowns/{id}.json",
+        "arxiv_source_dir": "data/sources/{id}",
         "crossref_path": "data/markdowns/{id}_crossref.json",
         "markdown_asset_path": "data/pdfs/{id}/{id}.zip",
         "pdf_path": "data/pdfs/{id}/{id}.pdf",

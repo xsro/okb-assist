@@ -179,6 +179,19 @@ pub fn id_from_doi(doi: &str) -> Option<String> {
     normalize_id(&normalized[prefix_len..])
 }
 
+/// 源码下载保留显式版本；书目 DOI 与去重仍沿用无版本 ID。
+pub fn source_id(raw: &str) -> Option<String> {
+    let raw = raw.trim().split(['?', '#']).next()?.trim_end_matches('/');
+    let mut id = normalize_id(raw).or_else(|| id_from_doi(raw))?;
+    let stem = raw.strip_suffix(".pdf").unwrap_or(raw);
+    if let Some(m) = re(&RE_VERSION, r"(?i)v\d+$").find(stem) {
+        let version = m.as_str()[1..].parse::<u32>().ok()?;
+        if version == 0 { return None; }
+        id.push_str(&format!("v{version}"));
+    }
+    id.is_ascii().then_some(id)
+}
+
 /// 这个 DOI 是否由 arXiv 注册（`10.48550/arXiv.*`）
 pub fn is_arxiv_doi(doi: &str) -> bool {
     id_from_doi(doi).is_some()

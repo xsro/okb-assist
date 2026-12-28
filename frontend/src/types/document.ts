@@ -302,6 +302,22 @@ export interface CrossrefRecordResponse {
 /** 网络元数据来源 */
 export type NetworkSource = 'arxiv' | 'crossref'
 
+export interface TexSourceResponse {
+  exists: boolean
+  manifest?: {
+    arxiv_id: string
+    main_file: string
+    files: string[]
+    warnings: string[]
+    generated_at: string
+  }
+}
+
+export interface TexSourcePage {
+  content: string
+  total_lines: number
+}
+
 export type CitationFormat = 'bibtex' | 'gbt7714'
 
 /** 引用条目响应（后端 /citation） */

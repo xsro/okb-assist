@@ -573,6 +573,13 @@ impl Settings {
             .to_string()
     }
 
+    pub fn arxiv_source_dir_template(&self) -> String {
+        self.get_system_config()["arxiv_source_dir"]
+            .as_str()
+            .unwrap_or("data/sources/{id}")
+            .replace("{system_dir}", &self.system_dir())
+    }
+
     pub fn crossref_path_template(&self) -> String {
         self.get_system_config()["crossref_path"]
             .as_str()

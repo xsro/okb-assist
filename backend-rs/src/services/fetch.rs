@@ -32,6 +32,8 @@ pub struct DownloadPolicy {
     pub attempts: u32,
     /// 重试基础退避秒数，按 2^n 递增，上限 30 秒
     pub backoff_secs: u64,
+    /// 下载字节上限（包括续传部分），默认不限。
+    pub max_bytes: Option<u64>,
 }
 
 impl Default for DownloadPolicy {
@@ -40,6 +42,7 @@ impl Default for DownloadPolicy {
             stall_timeout_secs: 120,
             attempts: 3,
             backoff_secs: 3,
+            max_bytes: None,
         }
     }
 }
@@ -50,7 +53,7 @@ impl DownloadPolicy {
         Self {
             stall_timeout_secs,
             attempts: (retries.min(10) as u32) + 1,
-            backoff_secs: 3,
+            ..Self::default()
         }
     }
 }
@@ -237,6 +240,9 @@ async fn fetch_once(
 
         match next {
             Ok(Some(chunk)) => {
+                if let Some(limit) = policy.max_bytes {
+                    anyhow::ensure!(written.saturating_add(chunk.len() as u64) <= limit, "超过下载大小限制 {}", human_size(limit));
+                }
                 file.write_all(&chunk).await?;
                 written += chunk.len() as u64;
                 if last_report.elapsed() >= Duration::from_secs(5) {
@@ -363,6 +369,7 @@ mod tests {
             stall_timeout_secs: 5,
             attempts: 3,
             backoff_secs: 0,
+            max_bytes: None,
         };
         let size = download_to_file(&stream_client(), &url, &dest, &[], policy, "测试包")
             .await

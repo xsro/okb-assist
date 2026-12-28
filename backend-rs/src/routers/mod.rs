@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod tex;
 pub mod chat;
 pub mod config;
 pub mod documents;

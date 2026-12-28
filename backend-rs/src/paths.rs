@@ -33,6 +33,21 @@ pub fn get_asset_path(settings: &Settings, doc_id: i64) -> String {
     resolve_template(&settings.markdown_asset_path_template(), doc_id, settings)
 }
 
+/// 每篇文献必须有独立目录，禁止配置成共享目录。
+pub fn arxiv_source_dir(settings: &Settings, doc_id: i64) -> anyhow::Result<PathBuf> {
+    let template = settings.arxiv_source_dir_template();
+    // 允许 ../data/{id}；占位符后不允许用 .. 抵消文献目录。
+    let expanded = crate::config_manager::ConfigManager::substitute_path_variables_str(&template, "{id}");
+    let (_, tail) = expanded.split_once("{id}")
+        .ok_or_else(|| anyhow::anyhow!("arxiv_source_dir 必须包含 {{id}}"))?;
+    anyhow::ensure!(
+        !std::path::Path::new(tail).components().any(|c| c == std::path::Component::ParentDir)
+            && !expanded.contains("{env:"),
+        "arxiv_source_dir 路径无效"
+    );
+    Ok(PathBuf::from(expanded.replace("{id}", &doc_id.to_string())))
+}
+
 pub fn get_crossref_path(settings: &Settings, doc_id: i64) -> String {
     resolve_template(&settings.crossref_path_template(), doc_id, settings)
 }

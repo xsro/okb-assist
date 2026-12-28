@@ -721,6 +721,11 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 - **礼貌**：arXiv 官方建议同一 IP 间隔 3 秒，本程序只在「上传一份 arXiv PDF」「手点一次按钮」时各发一次请求，
   没有额外限速器；**不要**在批量循环里并发猛拉 arXiv。
 
+### arXiv TeX 源码（独立于 PDF / MinerU）
+
+- `GET/POST /assist/api/documents/:id/tex` 查询清单 / 管理员同步下载（`arxiv_id` 可带版本，缺省从 DOI 取；`rebuild:true` 仅校验并重新处理本地包）。`GET .../tex/read` 与 MCP `read_source` / `grep_source` / `get_source_info` / `list_source_files` 共用 `routers::tex::inspect`，只读权限同文献正文。
+- `services/arxiv_source.rs` 在临时目录处理后原子切换清单，`tex_archive.rs` 限额解包，`tex_clean.rs` 仅静态处理，不运行 TeX。清单只列可读文本；不覆盖 Markdown、不参与向量索引。删除、合并、去重必须清理快照并持锁至删行，防止 ID 复用。
+
 ### 元数据抽取（信息补全）的校对语义
 
 实现在 `backend-rs/src/routers/pipeline.rs` 的 `do_extract_impl` + `backend-rs/src/services/llm.rs` 的 `extract_metadata` / `build_extract_prompt`。
@@ -750,7 +755,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
   - `POST /assist/api/chat` —— 请求 `{model?, messages, system?, temperature?, max_tokens?, tools?, tool_mode?, max_tool_rounds?}`，返回 `{content, steps, delta, notes, name, protocol, model, tool_mode, tool_rounds}`。
 - 模型选择：`Settings::llm_model_config(name)`（`backend-rs/src/config.rs`）按 `name` 取池中一项，未命中/留空回退第一项。
 - 对话生成：`LlmClient::chat_with_tools()`（`backend-rs/src/services/llm.rs`），Ollama 走 `/api/chat`，OpenAI 兼容走 `/chat/completions`；消息 role 允许 `system`/`user`/`assistant`/`tool`，无 `system` 时自动补默认系统提示词（开工具时再追加工具规则）；`max_tokens` 上限 8192、`temperature` 限幅 0-2。
-- **MCP 工具接入**：直接复用 `McpServer`（`backend-rs/src/mcp_server.rs`）的工具集（`list_tools()` / `call_tool()`，与 `/assist/mcp` 同一套实现；11 个只读工具 + `upload_pdf` 上传工具（admin/view-upload）+ 3 个 Markdown 写工具），服务端在**本请求内**完成「模型 → 工具 → 模型」循环（默认最长 5 轮、可用 `max_tool_rounds` 调整至 8），单条工具结果截断 12k 字符，重复的相同调用复用结果。**写工具按调用方角色过滤**：`McpServer::new()` 需传 `Role`，非 admin 的 `list_tools()` 不返回 `edit_markdown` / `replace_markdown` / `find_replace_markdown`，`call_tool()` 也直接拒绝（`forbidden`）；`upload_pdf` 对 `admin` / `view-upload` 可见可用（与 HTTP 上传端点一致），复用 `documents::ingest_pdf_upload`（支持服务端本地 `path` 流式读取或 ≤20MB `content_base64`；只入库不触发解析；MCP 请求体上限 32MB）。
+- **MCP 工具接入**：直接复用 `McpServer`（`backend-rs/src/mcp_server.rs`）的工具集（`list_tools()` / `call_tool()`，与 `/assist/mcp` 同一套实现；15 个只读工具 + `upload_pdf` 上传工具（admin/view-upload）+ 3 个 Markdown 写工具），服务端在**本请求内**完成「模型 → 工具 → 模型」循环（默认最长 5 轮、可用 `max_tool_rounds` 调整至 8），单条工具结果截断 12k 字符，重复的相同调用复用结果。**写工具按调用方角色过滤**：`McpServer::new()` 需传 `Role`，非 admin 的 `list_tools()` 不返回 `edit_markdown` / `replace_markdown` / `find_replace_markdown`，`call_tool()` 也直接拒绝（`forbidden`）；`upload_pdf` 对 `admin` / `view-upload` 可见可用（与 HTTP 上传端点一致），复用 `documents::ingest_pdf_upload`（支持服务端本地 `path` 流式读取或 ≤20MB `content_base64`；只入库不触发解析；MCP 请求体上限 32MB）。
 - **两种工具协议（`tool_mode`）**：
   - `native`：原生 function calling（请求带 `tools`，响应取 `tool_calls`）；
   - `prompt`：提示词协议（system 里给出工具 JSON Schema，模型输出 `{"tool_calls":[{"name","arguments"}]}`，解析后以 `user` 消息回传结果）——适用于不支持 function calling 的网关/思考型模型；
@@ -802,6 +807,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `runtime_state_path` | 运行时状态 sidecar 路径模板（`{id}` = 文档 ID；空串 = 只用进程内存） | `data/pipeline/{id}.json` |
 | `tmp_folder_path` | **临时/结果文件目录**：目前存放去重检测记录 `duplicate-scan.json`；相对路径按 `cwd`，支持 `{system_dir}` / `{env:VAR}`（与 `drive_root` 共用 `Settings::resolve_dir`） | `data/tmp` |
 | `drive_root` | 用户网盘根目录（私有 `users/{user_id}/`、公有 `_public/{folder_id}/`）；相对路径按 `cwd`，也可写绝对路径（独立磁盘/挂载点），支持 `{system_dir}` / `{env:VAR}` | `data/drive` |
+| `arxiv_source_dir` | 每篇文献独立的 TeX 源码目录，必须含 `{id}`，支持 `{system_dir}` / `{env:VAR}`。清单 `tex-manifest.json` 指向 `tex-<UUID>/` 下的 source.bin、files/、clean.tex、macros.json、sourcemap.json。改后需迁移目录并重启 | `data/sources/{id}` |
 | `crossref_path` | 网络元数据记录路径模板（arXiv 与 Crossref 共用，靠文件里的 `source` 区分） | `data/markdowns/{id}_crossref.json` |
 | `markdown_asset_path` | Markdown 资产包路径模板 | `data/pdfs/{id}/{id}.zip` |
 | `pdf_path` | PDF 文件路径模板 | `data/pdfs/{id}/{id}.pdf` |
@@ -917,7 +923,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 5. **配置/管理**（`config.rs`、`admin.rs`）：查看/更新服务配置、重连测试、统计、按文件哈希去重、索引重置。
 6. **问答**（`chat.rs`）：`GET /assist/api/chat/models`、`GET /assist/api/chat/tools` 列出模型池与可调用的 MCP 工具，`POST /assist/api/chat` 基于 `llm.models` 做多轮对话，并可在本请求内循环调用 MCP 工具（非流式）。见下方「问答（Chat）」。
 7. **向量库抽象**（`vector_db.rs` 工厂 `get_vector_db(db_id)` → Qdrant/Milvus/Chroma 适配器）。
-8. **MCP 服务**（`mcp_server.rs`）：**只有一个** `POST /assist/mcp/stream` 端点（Streamable HTTP 的最小可用子集：读完请求体 → 返回单个 JSON 响应；**没有 SSE 传输**、没有 `Mcp-Session-Id` 会话、没有事件流）；Bearer 认证接受用户会话/个人令牌（`Principal.mcp`）、受信任子网（需 `trusted_subnet_enabled`，角色取 `trusted_subnet_role`，与 API 中间件一致，**不再硬编码 admin**）。工具集 = 11 个只读工具 + `upload_pdf`（**admin / view-upload 可见/可用**，复用 `documents::ingest_pdf_upload`，输入 `path` 本地文件或 `content_base64`，只入库不解析）+ 3 个 Markdown 写工具（`edit_markdown` / `replace_markdown` / `find_replace_markdown`，**仅 admin 可见/可用**，`McpServer::new()` 必须传调用方 `Role`；写路径复用 `documents.rs` 的 `write_atomic` + `sync_doc_file_sizes`，不重写图片路径）。完整工具列表见 `frontend/public/docs/mcp-tools.md`（应用内 `/assist/docs/mcp-tools`）。
+8. **MCP 服务**（`mcp_server.rs`）：**只有一个** `POST /assist/mcp/stream` 端点（Streamable HTTP 的最小可用子集：读完请求体 → 返回单个 JSON 响应；**没有 SSE 传输**、没有 `Mcp-Session-Id` 会话、没有事件流）；Bearer 认证接受用户会话/个人令牌（`Principal.mcp`）、受信任子网（需 `trusted_subnet_enabled`，角色取 `trusted_subnet_role`，与 API 中间件一致，**不再硬编码 admin**）。工具集 = 15 个只读工具 + `upload_pdf`（**admin / view-upload 可见/可用**，复用 `documents::ingest_pdf_upload`，输入 `path` 本地文件或 `content_base64`，只入库不解析）+ 3 个 Markdown 写工具（`edit_markdown` / `replace_markdown` / `find_replace_markdown`，**仅 admin 可见/可用**，`McpServer::new()` 必须传调用方 `Role`；写路径复用 `documents.rs` 的 `write_atomic` + `sync_doc_file_sizes`，不重写图片路径）。完整工具列表见 `frontend/public/docs/mcp-tools.md`（应用内 `/assist/docs/mcp-tools`）。
 
 ## 后台任务（异步执行）
 

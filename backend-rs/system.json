@@ -4,6 +4,7 @@
   "log_path": "data/okb-log.jsonl",
   "max_concurrent_tasks": 3,
   "database_url": "sqlite:///./data/okb_assist.db",
+  "arxiv_source_dir": "data/sources/{id}",
   "crossref_path": "data/markdowns/{id}_crossref.json",
   "info_path": "data/okb-knowledge/markdowns/{id}.json",
   "markdown_path": "data/okb-knowledge/markdowns/{id}.md",

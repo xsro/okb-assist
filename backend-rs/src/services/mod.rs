@@ -1,6 +1,9 @@
 //! 服务适配器模块。
 
 pub mod arxiv;
+pub mod arxiv_source;
+pub mod tex_archive;
+pub mod tex_clean;
 pub mod bibtex;
 pub mod chat_store;
 pub mod citation;

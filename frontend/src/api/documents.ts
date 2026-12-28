@@ -11,6 +11,8 @@ import type {
   ChunkResponse,
   PdfInfoResponse,
   CrossrefRecordResponse,
+  TexSourceResponse,
+  TexSourcePage,
   CitationFormat,
   CitationResponse,
   BibtexImportResponse
@@ -587,6 +589,23 @@ export function getPdfInfo(id: number) {
 /** 已保存的 Crossref 原始记录 */
 export function getCrossrefRecord(id: number) {
   return apiGet<CrossrefRecordResponse>(`/assist/api/documents/${id}/crossref/`)
+}
+
+export function getTexSource(id: number) {
+  return apiGet<TexSourceResponse>(`/assist/api/documents/${id}/tex`)
+}
+
+/** 同步下载并清理源码，或仅从本地归档重建。 */
+export function prepareTexSource(id: number, options: { arxiv_id?: string; rebuild?: boolean }) {
+  return apiPost<TexSourceResponse>(`/assist/api/documents/${id}/tex`, options, { timeout: 300000 })
+}
+
+export function readTexSource(id: number, path: string, lineStart: number, lineCount: number) {
+  return apiGet<TexSourcePage>(`/assist/api/documents/${id}/tex/read`, {
+    path: path || undefined,
+    line_start: lineStart,
+    line_count: lineCount
+  })
 }
 
 /** 生成引用条目（BibTeX / GB/T 7714） */

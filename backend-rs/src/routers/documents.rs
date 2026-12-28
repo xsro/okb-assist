@@ -350,6 +350,8 @@ pub fn router() -> axum::Router<()> {
         .route("/assist/api/documents/:id/pdf-info/", get(get_pdf_info))
         .route("/assist/api/documents/:id/pdf-info", get(get_pdf_info))
         .route("/assist/api/documents/:id/crossref/", get(get_crossref_record))
+        .route("/assist/api/documents/:id/tex", get(super::tex::info).post(super::tex::prepare))
+        .route("/assist/api/documents/:id/tex/read", get(super::tex::read))
         .route("/assist/api/documents/:id/crossref", get(get_crossref_record))
         .route("/assist/api/documents/:id/citation/", get(get_citation))
         .route("/assist/api/documents/:id/citation", get(get_citation))
@@ -1242,6 +1244,10 @@ async fn delete_document(
     }
     match fetch_doc(&db, id).await {
         Ok(Some(doc)) => {
+            let _tex_guard = match super::tex::remove(&settings, id).await {
+                Ok(guard) => guard,
+                Err(resp) => return resp,
+            };
             // 删除本地文件
             let _ = std::fs::remove_file(paths::get_pdf_path(&settings, id));
             let _ = std::fs::remove_file(paths::get_markdown_path(&settings, id));
@@ -1372,6 +1378,10 @@ async fn merge_documents(
     // 删除源文档：向量点 + 本地文件 + 索引记录 + 数据库记录
     let mut deleted: Vec<i64> = Vec::new();
     for sid in &merged_sources {
+        let _tex_guard = match super::tex::remove(&settings, *sid).await {
+            Ok(guard) => guard,
+            Err(resp) => return resp,
+        };
         // 删除向量点（异步，失败不影响主流程）
         if let Ok(adapter) = crate::services::vector_db::get_vector_db(None) {
             let _ = adapter.delete_document(0, *sid).await;
