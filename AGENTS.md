@@ -724,7 +724,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 ### arXiv TeX 源码（独立于 PDF / MinerU）
 
 - `GET/POST /assist/api/documents/:id/tex` 查询清单 / 管理员同步下载（`arxiv_id` 可带版本，缺省从 DOI 取；`rebuild:true` 仅校验并重新处理本地包）。`GET .../tex/read` 与 MCP `read_source` / `grep_source` / `get_source_info` / `list_source_files` 共用 `routers::tex::inspect`，只读权限同文献正文。
-- `services/arxiv_source.rs` 在临时目录处理后原子切换清单，`tex_archive.rs` 限额解包，`tex_clean.rs` 仅静态处理，不运行 TeX。清单只列可读文本；不覆盖 Markdown、不参与向量索引。删除、合并、去重必须清理快照并持锁至删行，防止 ID 复用。
+- `services/arxiv_source.rs` 在临时目录处理后原子切换清单，`tex_archive.rs` 限额流式转存完整工程到 `source.zip`，首次转换逐条校验 CRC，清单分别保存下载包 `source_sha256` 和本地 `zip_sha256`。按路径读取只解压目标条目；旧清单无 `zip_sha256` 时仍可读 `files/`，本地重建会校验 `source.bin` 并离线迁移，成功后才清理旧快照，`tex_clean.rs` 仅静态处理，不运行 TeX。清单只列可读文本；不覆盖 Markdown、不参与向量索引。删除、合并、去重必须清理快照并持锁至删行，防止 ID 复用。
 
 ### 元数据抽取（信息补全）的校对语义
 
@@ -807,7 +807,7 @@ arXiv 自 2022 年起给每篇论文注册 **DataCite** DOI（`10.48550/arXiv.<i
 | `runtime_state_path` | 运行时状态 sidecar 路径模板（`{id}` = 文档 ID；空串 = 只用进程内存） | `data/pipeline/{id}.json` |
 | `tmp_folder_path` | **临时/结果文件目录**：目前存放去重检测记录 `duplicate-scan.json`；相对路径按 `cwd`，支持 `{system_dir}` / `{env:VAR}`（与 `drive_root` 共用 `Settings::resolve_dir`） | `data/tmp` |
 | `drive_root` | 用户网盘根目录（私有 `users/{user_id}/`、公有 `_public/{folder_id}/`）；相对路径按 `cwd`，也可写绝对路径（独立磁盘/挂载点），支持 `{system_dir}` / `{env:VAR}` | `data/drive` |
-| `arxiv_source_dir` | 每篇文献独立的 TeX 源码目录，必须含 `{id}`，支持 `{system_dir}` / `{env:VAR}`。清单 `tex-manifest.json` 指向 `tex-<UUID>/` 下的 source.bin、files/、clean.tex、macros.json、sourcemap.json。改后需迁移目录并重启 | `data/sources/{id}` |
+| `arxiv_source_dir` | 每篇文献独立的 TeX 源码目录，必须含 `{id}`，支持 `{system_dir}` / `{env:VAR}`。清单 `tex-manifest.json` 指向 `tex-<UUID>/` 下的 source.zip、clean.tex、macros.json、sourcemap.json。改后需迁移目录并重启 | `data/sources/{id}` |
 | `crossref_path` | 网络元数据记录路径模板（arXiv 与 Crossref 共用，靠文件里的 `source` 区分） | `data/markdowns/{id}_crossref.json` |
 | `markdown_asset_path` | Markdown 资产包路径模板 | `data/pdfs/{id}/{id}.zip` |
 | `pdf_path` | PDF 文件路径模板 | `data/pdfs/{id}/{id}.pdf` |

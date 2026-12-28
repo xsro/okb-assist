@@ -25,7 +25,11 @@ pub struct Manifest {
     pub files: Vec<String>,
     pub warnings: Vec<String>,
     generated_at: String,
+    /// 下载包原始哈希，转换 ZIP 后仍保留以供溯源。
     source_sha256: String,
+    /// 旧版清单没有该字段，仍从 files/ 读取，下次重建时迁移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zip_sha256: Option<String>,
     generation: String,
 }
 impl Manifest {
@@ -88,25 +92,39 @@ pub async fn prepare(root: PathBuf, id: String, rebuild: bool) -> Result<Manifes
     let old = manifest(&root).await?;
     tokio::fs::create_dir_all(&root).await?;
     let stage = tempfile::Builder::new().prefix(".tex-").tempdir_in(&root)?;
-    let archive = stage.path().join("source.bin");
-    if rebuild {
+    let local = if rebuild {
         let previous = old.as_ref().context("没有可重建的本地源码包")?;
         ensure!(previous.arxiv_id == id, "本地源码与请求的 arXiv ID 不一致");
-        tokio::fs::copy(previous.dir(&root)?.join("source.bin"), &archive).await?;
+        Some(previous)
+    } else {
+        None
+    };
+    let verified_zip = local.and_then(|m| m.zip_sha256.clone());
+    let name = if verified_zip.is_some() {
+        "source.zip"
+    } else {
+        "source.bin"
+    };
+    let archive = stage.path().join(name);
+    if let Some(previous) = local {
+        tokio::fs::copy(previous.dir(&root)?.join(name), &archive).await?;
     } else {
         download(&id, &archive).await?;
     }
     let hash =
         crate::utils::calculate_file_hash_async(archive.to_string_lossy().into_owned()).await?;
-    if rebuild {
+    let source_sha256 = if let Some(previous) = local {
         ensure!(
-            old.as_ref().is_some_and(|m| m.source_sha256 == hash),
+            verified_zip.as_ref().unwrap_or(&previous.source_sha256) == &hash,
             "本地源码包校验失败"
         );
-    }
+        previous.source_sha256.clone()
+    } else {
+        hash
+    };
     // 阻塞任务只写临时目录；即使请求被取消也不会在后台发布。
     let (stage, m, pointer) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let m = build(stage.path(), id, hash)?;
+        let m = build(stage.path(), id, source_sha256, verified_zip)?;
         let mut pointer =
             tempfile::NamedTempFile::new_in(stage.path().parent().context("无效暂存路径")?)?;
         std::io::Write::write_all(&mut pointer, &serde_json::to_vec_pretty(&m)?)?;
@@ -130,9 +148,22 @@ pub async fn prepare(root: PathBuf, id: String, rebuild: bool) -> Result<Manifes
     Ok(m)
 }
 
-fn build(dir: &Path, arxiv_id: String, source_sha256: String) -> Result<Manifest> {
-    let files = tex_archive::unpack(&dir.join("source.bin"), &dir.join("files"))
-        .map_err(anyhow::Error::msg)?;
+fn build(
+    dir: &Path,
+    arxiv_id: String,
+    source_sha256: String,
+    verified_zip: Option<String>,
+) -> Result<Manifest> {
+    let zip = dir.join("source.zip");
+    let (files, zip_sha256) = if let Some(hash) = verified_zip {
+        (tex_archive::read_texts(&zip, false)?, hash)
+    } else {
+        let raw = dir.join("source.bin");
+        let files = tex_archive::convert(&raw, &zip)?;
+        let hash = crate::utils::calculate_file_hash(&zip.to_string_lossy())?;
+        fs::remove_file(raw)?;
+        (files, hash)
+    };
     let output = tex_clean::clean(&files).map_err(anyhow::Error::msg)?;
     fs::write(dir.join("clean.tex"), output.text)?;
     fs::write(
@@ -164,6 +195,7 @@ fn build(dir: &Path, arxiv_id: String, source_sha256: String) -> Result<Manifest
         warnings: output.warnings,
         generated_at: crate::utils::now_iso(),
         source_sha256,
+        zip_sha256: Some(zip_sha256),
         generation: uuid::Uuid::new_v4().to_string(),
     })
 }
@@ -191,7 +223,11 @@ pub fn read(root: &Path, m: &Manifest, opts: ReadOptions) -> Result<Value> {
                         .all(|c| matches!(c, Component::Normal(_))),
                 "源码路径不在清单中"
             );
-            dir.join("files").join(name)
+            if m.zip_sha256.is_some() {
+                dir.join("source.zip")
+            } else {
+                dir.join("files").join(name)
+            }
         }
         None => match opts.artifact.as_deref().unwrap_or("clean") {
             "clean" => dir.join("clean.tex"),
@@ -204,12 +240,20 @@ pub fn read(root: &Path, m: &Manifest, opts: ReadOptions) -> Result<Value> {
         file.canonicalize()?.starts_with(dir.canonicalize()?),
         "源码路径越界"
     );
+    let file = fs::File::open(file)?;
+    if let Some(name) = opts.path.as_deref().filter(|_| m.zip_sha256.is_some()) {
+        return tex_archive::with_text(file, name, |stream| read_lines(stream, &opts));
+    }
+    read_lines(file, &opts)
+}
+
+fn read_lines(stream: impl std::io::Read, opts: &ReadOptions) -> Result<Value> {
     use std::io::BufRead;
     let count = opts.line_count.unwrap_or(200).clamp(1, 2000);
     if let Some(q) = &opts.query {
         ensure!(!q.is_empty() && q.len() <= 512, "搜索词长度须为 1–512 字节");
     }
-    let mut reader = std::io::BufReader::new(fs::File::open(file)?);
+    let mut reader = std::io::BufReader::new(stream);
     let mut buf = Vec::new();
     let mut total = 0;
     let mut matches = Vec::new();
@@ -280,11 +324,29 @@ mod tests {
         fs::write(&archive, "% comment\n\\section{Intro}\nProof\n")?;
         let hash =
             crate::utils::calculate_file_hash_async(archive.to_string_lossy().into_owned()).await?;
-        let old = build(stage.path(), id.clone(), hash)?;
+        fs::create_dir(stage.path().join("files"))?;
+        fs::copy(&archive, stage.path().join("files/main.tex"))?;
+        let old: Manifest = serde_json::from_value(json!({
+            "arxiv_id":id, "source_sha256":hash, "generation":uuid::Uuid::new_v4().to_string(),
+            "files":["main.tex"], "main_file":"main.tex", "warnings":[], "generated_at":""
+        }))?;
         fs::rename(stage.path(), old.dir(root)?)?;
         fs::write(root.join("tex-manifest.json"), serde_json::to_vec(&old)?)?;
-        let m = prepare(root.into(), id.clone(), true).await?;
+        let raw = json!({"path":"main.tex","query":"Proof"});
+        let expected = read(root, &old, serde_json::from_value(raw.clone())?)?;
+        let migrated = prepare(root.into(), id.clone(), true).await?;
         assert!(!old.dir(root)?.exists());
+        let dir = migrated.dir(root)?;
+        assert!(dir.join("source.zip").is_file());
+        assert!(!dir.join("files").exists() && !dir.join("source.bin").exists());
+        assert_eq!(
+            read(root, &migrated, serde_json::from_value(raw)?)?,
+            expected
+        );
+        let m = prepare(root.into(), id.clone(), true).await?;
+        assert_eq!(m.source_sha256, hash);
+        assert_eq!(m.zip_sha256, migrated.zip_sha256);
+        assert!(m.zip_sha256.is_some());
         let page = |args| read(root, &m, serde_json::from_value(args).unwrap());
         assert_eq!(page(json!({"line_start":1}))?["content"], "Proof");
         assert_eq!(
@@ -294,7 +356,7 @@ mod tests {
         assert_eq!(page(json!({"query":"Proof"}))?["matches"][0]["line"], 1);
         assert_eq!(page(json!({"artifact":"sourcemap"}))?["total_lines"], 2);
         assert!(page(json!({"path":"../source.bin"})).is_err());
-        fs::write(m.dir(root)?.join("source.bin"), "broken")?;
+        fs::write(m.dir(root)?.join("source.zip"), "broken")?;
         assert!(prepare(root.into(), id, true).await.is_err());
         assert_eq!(manifest(root).await?.unwrap().generation, m.generation);
         remove(root).await?;
