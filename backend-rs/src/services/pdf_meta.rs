@@ -110,11 +110,14 @@ pub async fn doi_from_pdf_metadata_async(path: String) -> Option<String> {
 /// `(10.1016/S0947-3580\(96\)70038-9)` 被截成 `10.1016/S0947-3580`，
 /// 导致上传去重比不中库里完整的 DOI（最后新建重复记录而不是补入缺 PDF 的旧条目）。
 /// 所以先走与元信息报告相同的 PDF 字典解析（内部会反转义）再扫。
+///
+/// 扫描前按 `doi_key_rank` 排序：WPS 导出的 PDF 会同时写 `/WPS-ARTICLEDOI`（文章 DOI）与
+/// `/WPS-JOURNALDOI`（刊级 ISSN DOI），后者必须排在后面（且 `scan_doi` 会跳过刊级值）。
 fn doi_from_mutool_info(output: &str) -> Option<String> {
     let entries = parse_pdf_dict_entries(output);
     if !entries.is_empty() {
-        let joined = entries
-            .iter()
+        let joined = entries_by_doi_rank(&entries)
+            .into_iter()
             .map(|(k, v)| format!("{} {}", k, v))
             .collect::<Vec<_>>()
             .join("\n");
@@ -124,6 +127,36 @@ fn doi_from_mutool_info(output: &str) -> Option<String> {
     }
     // 输出不是预期的字典格式时退回原始文本，保持旧行为
     doi_from_metadata_text(output)
+}
+
+/// Info 键名的 DOI 可信度（越小越先扫，与 client-rs 的 `doi_key_rank` 对齐）
+///
+/// WPS 导出的 PDF 会把刊级 DOI 和文章 DOI 并存：`/WPS-ARTICLEDOI` = `10.1049/cth2.12206`、
+/// `/WPS-JOURNALDOI` = `10.1049/(ISSN)1751-8652`。后者标识的是刊物，拿它登记会把同刊文章
+/// 并成同一条记录，所以带 `article` 的键排最前，其次才是单纯的 `/doi`。
+fn doi_key_rank(key: &str) -> u8 {
+    let k = key.to_ascii_lowercase();
+    let plain: String = k.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if k.contains("doi") && k.contains("article") {
+        0
+    } else if plain == "doi" {
+        1
+    } else if k.contains("doi") {
+        2
+    } else {
+        3
+    }
+}
+
+/// 按 DOI 键名可信度排序 Info 条目（同分按键名排序，保证结果与字典顺序无关）
+fn entries_by_doi_rank(entries: &[(String, String)]) -> Vec<&(String, String)> {
+    let mut refs: Vec<&(String, String)> = entries.iter().collect();
+    refs.sort_by(|a, b| {
+        doi_key_rank(&a.0)
+            .cmp(&doi_key_rank(&b.0))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    refs
 }
 
 /// 从任意元数据文本里认 DOI：先按 DOI 文本扫；arXiv 的 PDF 只给 `/arXivID`
@@ -927,8 +960,9 @@ fn info_dict_from_entries(entries: &[(String, String)]) -> Option<InfoDict> {
     };
     // DOI 可能在任何自定义键里（`/DOI`、`/doi`、`/Subject`…），整份 Info 字典扫一遍最省事。
     // arXiv 的 PDF 就把 `10.48550/arXiv.xxxx` 写在 `/DOI` 里（同时还有一个 `/arXivID`）。
-    let joined: String = entries
-        .iter()
+    // 按 DOI 键名可信度排序，避免 `/WPS-JOURNALDOI` 排在文章 DOI 前面被先扫到。
+    let joined: String = entries_by_doi_rank(entries)
+        .into_iter()
         .map(|(k, v)| format!("{} {}", k, v))
         .collect::<Vec<_>>()
         .join("\n");
@@ -2508,12 +2542,16 @@ pub(crate) fn scan_doi(text: &str) -> Option<String> {
     // 先把折行的 DOI 拼回来（否则 `10.3969/j.` + `issn.1007-…` 只会抽到前半截）
     let joined = join_wrapped_doi_lines(text);
     let text = joined.as_str();
-    // 逐个候选往下找：第一个候选可能是「原文的 DOI」（见 `is_foreign_doi_line`），要跳过
+    // 逐个候选往下找：第一个候选可能是「原文的 DOI」（见 `is_foreign_doi_line`），要跳过；
+    // 刊级/书级标识（`10.1002/(ISSN)1099-1239`）也不是这篇文章的 DOI，同样跳过。
     for m in re(&RE_DOI_PLAIN, r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+").find_iter(text) {
         if foreign_doi_at(text, m.start()) {
             continue;
         }
         let extended = extend_doi_over_space(m.as_str(), &text[m.end()..]);
+        if is_journal_level_doi(&extended) {
+            continue;
+        }
         if let Some(doi) = normalize_doi(&extended) {
             return Some(doi);
         }
@@ -2554,11 +2592,21 @@ pub(crate) fn scan_doi(text: &str) -> Option<String> {
         let doi = doi
             .trim_end_matches(|c: char| c == '.' || c == ',' || c == ';' || c == ')')
             .to_string();
+        if is_journal_level_doi(&doi) {
+            continue;
+        }
         if re(&RE_DOI_EXACT, r"^10\.\d{4,9}/[-._;()/:A-Za-z0-9]{4,100}$").is_match(&doi) {
             return normalize_doi(&doi);
         }
     }
     None
+}
+
+/// 刊级/书级标识（`10.1002/(ISSN)1099-1239` / `10.xxxx/(ISBN)…`）不是这篇文章的 DOI，
+/// 判据与 client-rs 的 `find_doi_in` 一致（大小写不敏感的比较 `(issn` / `(isbn`）。
+fn is_journal_level_doi(doi: &str) -> bool {
+    let lower = doi.to_ascii_lowercase();
+    lower.contains("(issn") || lower.contains("(isbn")
 }
 
 // ── 引用格式 ────────────────────────────────────────────
@@ -3501,6 +3549,32 @@ fn parse_year_from_date(date_str: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_doi_prefers_article_doi_over_journal_doi() {
+        // WPS 导出的 PDF 把刊级 DOI 与文章 DOI 并存：前者标识刊物，不能当这篇文献的 DOI
+        let out = "770 0 obj\n<<\n  /Subject (Intl J Robust & Nonlinear 0.0)\n  /WPS-JOURNALDOI (10.1002/\\(ISSN\\)1099-1239)\n  /Title (Distributed Practical Prescribed-Time Recovery)\n  /WPS-ARTICLEDOI (10.1002/rnc.70902)\n>>\nendobj\n";
+        assert_eq!(
+            doi_from_mutool_info(out).as_deref(),
+            Some("10.1002/rnc.70902")
+        );
+    }
+
+    #[test]
+    fn scan_doi_skips_journal_level_issn_doi() {
+        // 只有刊级 DOI 时返回 None（不把刊物标识写成文献 DOI）
+        assert_eq!(scan_doi("10.1002/(ISSN)1099-1239"), None);
+        // 同一段里跟着文章 DOI 时应命中后者
+        assert_eq!(
+            scan_doi("WPS-JOURNALDOI 10.1049/(ISSN)1751-8652\nWPS-ARTICLEDOI 10.1049/cth2.12206").as_deref(),
+            Some("10.1049/cth2.12206")
+        );
+        // 常规中文期刊 `j.issn.` 写法不受影响
+        assert_eq!(
+            scan_doi("doi:10.3969/j.issn.1007-130X.2024.12.001").as_deref(),
+            Some("10.3969/j.issn.1007-130X.2024.12.001")
+        );
+    }
 
     #[test]
     fn info_doi_with_escaped_parentheses_is_not_truncated() {
