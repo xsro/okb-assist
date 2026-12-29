@@ -1149,7 +1149,26 @@ async fn update_document(
     merge_text!(keywords);
     merge_text!(abstract_text);
     merge_text!(category);
-    merge_text!(language);
+    if let Some(raw) = body.language {
+        doc.language = match blank_to_none(raw) {
+            None => None,
+            Some(raw) => match i18n::normalize_lang_key(&raw) {
+                Some(code) => Some(code),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "detail": format!(
+                                "language 仅支持 2–3 位 ISO 语言码（如 en / zh）：{}",
+                                raw
+                            )
+                        })),
+                    )
+                        .into_response();
+                }
+            },
+        };
+    }
 
     // 翻译：键缺省 = 不修改；`null` = 清空；对象 = 校验后整体替换
     if let Some(raw) = body.i18n {

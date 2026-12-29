@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::models::Document;
-use crate::services::pdf_meta::{contains_han, normalize_doi};
+use crate::services::pdf_meta::{is_han, normalize_doi};
 
 /// 单个语言下的元数据字段（键名与基础列同名）。
 ///
@@ -71,23 +71,43 @@ pub fn normalize_lang_key(raw: &str) -> Option<String> {
     Some(primary.to_string())
 }
 
-/// 记录的基础语言：优先用 `language` 列，缺失时按标题是否含汉字推断（zh / en）；
-/// 都无法判定时返回 `None`（此时**不拆**翻译，全部写基础列）。
-pub fn base_language(declared: Option<&str>, title: Option<&str>) -> Option<String> {
-    if let Some(lang) = declared.and_then(normalize_lang_key) {
-        return Some(lang);
-    }
-    let title = title.unwrap_or("").trim();
+/// 从标题推断语言（仅在 `language` 列缺失时作为兜底）。
+///
+/// **不能**把「标题里出现任意一个汉字」等同于中文文献：Zotero 文件名占位标题常见的
+/// 「Laurini 等 - 2021 - …」「Yan和Hayakawa - 2022 - …」只含一个「等/和」，会把英文论文
+/// 误判成中文。规则：
+/// - 含平假名/片假名 → `ja`；含谚文 → `ko`；
+/// - 至少出现 2 个汉字 → `zh`（兼容「英文正题 + 中文副题」这类双语题名）；
+/// - 否则含 ASCII 字母 → `en`；
+/// - 否则无法判定 → `None`。
+pub fn infer_language_from_title(title: &str) -> Option<String> {
+    let title = title.trim();
     if title.is_empty() {
         return None;
     }
-    if contains_han(title) {
+    if title.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF)) {
+        return Some("ja".to_string());
+    }
+    if title.chars().any(|c| matches!(c as u32, 0xAC00..=0xD7AF)) {
+        return Some("ko".to_string());
+    }
+    let han = title.chars().filter(|c| is_han(*c)).count();
+    if han >= 2 {
         return Some("zh".to_string());
     }
     if title.chars().any(|c| c.is_ascii_alphabetic()) {
         return Some("en".to_string());
     }
     None
+}
+
+/// 记录的基础语言：优先用 `language` 列，缺失时按标题推断（见 `infer_language_from_title`）；
+/// 都无法判定时返回 `None`（此时**不拆**翻译，全部写基础列）。
+pub fn base_language(declared: Option<&str>, title: Option<&str>) -> Option<String> {
+    if let Some(lang) = declared.and_then(normalize_lang_key) {
+        return Some(lang);
+    }
+    title.and_then(infer_language_from_title)
 }
 
 /// 单语言权威源（Crossref 等）该写到哪里：`Some(lang)` = 写 `i18n[lang]`，`None` = 写基础列。
@@ -298,6 +318,37 @@ pub fn fill_doc_missing(doc: &mut Document, meta: &Value) {
     if doc.journal.as_deref().map_or(true, |s| s.trim().is_empty()) {
         if let Some(j) = flat_text(meta, "journal") {
             doc.journal = Some(j);
+        }
+    }
+
+    // PDF 启发式对英文文献只产出 `*_en` 键（`abstract_en` / `journal_en` 等）：
+    // 基础语言为英文或无法判定时，这些值就是正文本体，先补进仍为空的基础列，避免被当成翻译丢掉。
+    let base_hint = base_language(doc.language.as_deref(), doc.title.as_deref());
+    if base_hint.as_deref().map_or(true, |l| l == "en") {
+        if doc.title.as_deref().map_or(true, |s| s.trim().is_empty()) {
+            if let Some(t) = flat_text(meta, "title_en") {
+                doc.title = Some(t);
+            }
+        }
+        if doc.authors.as_deref().map_or(true, |s| s.trim().is_empty()) {
+            if let Some(a) = flat_list_text(meta, "authors_en") {
+                doc.authors = Some(a);
+            }
+        }
+        if doc.keywords.as_deref().map_or(true, |s| s.trim().is_empty()) {
+            if let Some(k) = flat_list_text(meta, "keywords_en") {
+                doc.keywords = Some(k);
+            }
+        }
+        if doc.abstract_text.as_deref().map_or(true, |s| s.trim().is_empty()) {
+            if let Some(a) = flat_text(meta, "abstract_en") {
+                doc.abstract_text = Some(a);
+            }
+        }
+        if doc.journal.as_deref().map_or(true, |s| s.trim().is_empty()) {
+            if let Some(j) = flat_text(meta, "journal_en") {
+                doc.journal = Some(j);
+            }
         }
     }
 
@@ -538,6 +589,51 @@ mod tests {
         let mut preferred = map.clone();
         merge_prefer(&mut preferred, &incoming);
         assert_eq!(preferred["en"].title.as_deref(), Some("New"));
+    }
+
+    #[test]
+    fn infers_language_from_title_without_misfiring_on_filename_placeholders() {
+        // 文件名占位标题里的「等 / 和」只有一个汉字，不能据此判成中文文献
+        assert_eq!(
+            infer_language_from_title(
+                "Laurini 等 - 2021 - A Graph-Based Algorithm for Optimal Control of Switched Systems"
+            )
+            .as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            infer_language_from_title(
+                "Yan和Hayakawa - 2022 - Stability Analysis of Nash Equilibrium"
+            )
+            .as_deref(),
+            Some("en")
+        );
+        // 真正的中文题名 / 中英双语题名仍判 zh
+        assert_eq!(
+            infer_language_from_title("滑模变结构控制 MATLAB 仿真").as_deref(),
+            Some("zh")
+        );
+        assert_eq!(
+            infer_language_from_title(
+                "MATLAB Simulation for Sliding Mode Control 滑模变结构控制 MATLAB 仿真"
+            )
+            .as_deref(),
+            Some("zh")
+        );
+        assert_eq!(
+            infer_language_from_title("日本語のタイトル").as_deref(),
+            Some("ja")
+        );
+        assert_eq!(infer_language_from_title("1234").as_deref(), None);
+        // 显式声明优先于标题推断
+        assert_eq!(
+            base_language(Some("zh-CN"), Some("English title")).as_deref(),
+            Some("zh")
+        );
+        assert_eq!(
+            base_language(None, Some("Laurini 等 - 2021 - English title")).as_deref(),
+            Some("en")
+        );
     }
 
     #[test]

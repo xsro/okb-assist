@@ -974,6 +974,18 @@ impl MetaRecord {
         text_field!(abstract_en, "abstract_en", en_moot);
         text_field!(category, "category");
         text_field!(language, "language");
+        if !self.language.trim().is_empty() {
+            if let Some(norm) = i18n::normalize_lang_key(&self.language) {
+                if norm != self.language {
+                    changes.push(format!(
+                        "language: {} → {}",
+                        display_text(&self.language),
+                        display_text(&norm)
+                    ));
+                    self.language = norm;
+                }
+            }
+        }
 
         // 年份单独处理：模型返回 null / 空串 / 非法值表示无法确定（清空）
         if let Some(fresh) = meta_year(new, "year") {
@@ -1559,9 +1571,11 @@ async fn apply_network_record(
     parsed: &Value,
     label: &str,
 ) {
-    let (base_lang, route) = crossref_route(parsed, doc);
+    let (_, route) = crossref_route(parsed, doc);
 
-    // 语言不同：文本字段覆盖 i18n，基础列（中文）一律不动
+    // 语言不同：文本字段覆盖 i18n，基础列（中文）一律不动。
+    // 这里不把推断出的基础语言写回 `language` 列：它可能只是从占位标题猜出来的
+    // （旧实现会把 Zotero 文件名里的「等/和」固化成 zh）。
     if let Some(lang) = route {
         let mut map = i18n::parse(doc.i18n.as_deref());
         let incoming = i18n::single_lang_map(&lang, i18n::fields_from_flat(parsed));
@@ -1573,14 +1587,12 @@ async fn apply_network_record(
                 doi = COALESCE(?, doi), \
                 source = COALESCE(?, source), \
                 doc_type = COALESCE(?, doc_type), \
-                language = COALESCE(language, ?), \
                 i18n = ?, updated_at = ? WHERE id = ?",
         )
         .bind(value_i64(parsed, "year"))
         .bind(value_str(parsed, "doi").and_then(|d| normalize_doi(&d)))
         .bind(value_str(parsed, "source"))
         .bind(value_str(parsed, "doc_type").map(|t| normalize_doc_type(&t)))
-        .bind(base_lang.unwrap_or_default())
         .bind(&i18n_db)
         .bind(now_iso())
         .bind(doc_id)
@@ -1593,6 +1605,7 @@ async fn apply_network_record(
     let authors_text = value_list_text(parsed, "authors");
     let keywords_text = value_list_text(parsed, "keywords");
     let doi_norm = value_str(parsed, "doi").and_then(|d| normalize_doi(&d));
+    let source_lang = i18n::source_language(parsed);
 
     // 覆盖式更新：网络数据（arXiv / Crossref）非空值覆盖已有字段，空值保留原字段
     let _ = sqlx::query(
@@ -1618,7 +1631,7 @@ async fn apply_network_record(
     .bind(keywords_text)
     .bind(value_str(parsed, "abstract"))
     .bind(value_str(parsed, "doc_type").map(|t| normalize_doc_type(&t)))
-    .bind(value_str(parsed, "language"))
+    .bind(source_lang)
     .bind(now_iso())
     .bind(doc_id)
     .execute(db.pool())

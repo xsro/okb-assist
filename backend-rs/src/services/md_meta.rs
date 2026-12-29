@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 use super::pdf_meta::{
-    char_count, collapse_spaces, contains_han, find_citation, head_before_references,
+    char_count, collapse_spaces, find_citation, head_before_references,
     normalize_fullwidth, parse_citation_fields, scan_doi,
 };
 
@@ -214,11 +214,14 @@ pub fn extract_metadata_from_markdown(markdown: &str) -> Value {
         return Value::Object(Map::new());
     }
 
-    // 4) 语言：有题名时按汉字判断（供 `MetaRecord::apply` 处理 `*_en` 字段的“无意义”逻辑）
+    // 4) 语言：有题名时按统一规则推断（供 `MetaRecord::apply` 处理 `*_en` 字段的“无意义”逻辑）
     if let Some(title) = map.get("title").and_then(|v| v.as_str()) {
         if char_count(title) >= 4 {
-            let language = if contains_han(title) { "zh" } else { "en" };
-            map.insert("language".to_string(), Value::String(language.to_string()));
+            if let Some(language) =
+                crate::services::i18n::infer_language_from_title(title)
+            {
+                map.insert("language".to_string(), Value::String(language));
+            }
         }
     }
 

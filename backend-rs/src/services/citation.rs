@@ -160,13 +160,11 @@ impl CitationRecord {
         )
         .to_string();
 
-        let language = doc.language.clone().unwrap_or_else(|| {
-            if title.chars().any(is_cjk) {
-                "zh".to_string()
-            } else {
-                "en".to_string()
-            }
-        });
+        let language = crate::services::i18n::base_language(
+            doc.language.as_deref(),
+            Some(title.as_str()),
+        )
+        .unwrap_or_else(|| "en".to_string());
 
         Self {
             crossref_type,
@@ -189,9 +187,11 @@ impl CitationRecord {
 
     /// 是否中文记录（用于“等”/“et al”等本地化差异）
     fn is_chinese(&self) -> bool {
-        self.language.to_lowercase().starts_with("zh")
-            || self.authors.iter().any(|a| a.is_cjk())
-            || self.title.chars().any(is_cjk)
+        matches!(
+            crate::services::i18n::base_language(Some(&self.language), Some(&self.title))
+                .as_deref(),
+            Some("zh")
+        )
     }
 }
 

@@ -571,7 +571,7 @@ fn doc_type_of(entry_type: &str) -> &'static str {
     }
 }
 
-/// 语言字段规范化：只认中/英，其它原样保留（小写）
+/// 语言字段规范化：常见全称 / ISO 代码 → 2–3 位小写语言码
 fn normalize_language(raw: &str) -> String {
     let l = raw.trim().to_lowercase();
     if l.is_empty() {
@@ -582,7 +582,22 @@ fn normalize_language(raw: &str) -> String {
     } else if l.starts_with("en") || l == "eng" || l.contains("english") {
         "en".to_string()
     } else {
-        l
+        match l.as_str() {
+            "german" | "deutsch" => "de".to_string(),
+            "french" | "français" | "francais" => "fr".to_string(),
+            "spanish" | "español" | "espanol" => "es".to_string(),
+            "italian" => "it".to_string(),
+            "portuguese" => "pt".to_string(),
+            "russian" => "ru".to_string(),
+            "japanese" => "ja".to_string(),
+            "korean" => "ko".to_string(),
+            "arabic" => "ar".to_string(),
+            "dutch" => "nl".to_string(),
+            "polish" => "pl".to_string(),
+            "turkish" => "tr".to_string(),
+            "swedish" => "sv".to_string(),
+            _ => crate::services::i18n::normalize_lang_key(&l).unwrap_or(l),
+        }
     }
 }
 
