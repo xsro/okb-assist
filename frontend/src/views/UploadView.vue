@@ -149,7 +149,7 @@
       </div>
     </div>
 
-    <!-- BibTeX 批量新建条目 -->
+    <!-- BibTeX / IEEE CSV 批量新建条目 -->
     <BibtexImportPanel />
   </div>
 </template>

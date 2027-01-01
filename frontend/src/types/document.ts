@@ -330,13 +330,13 @@ export interface CitationResponse {
   content: string
 }
 
-// ── BibTeX 批量新建条目 ──────────────────────────────────
+// ── BibTeX / IEEE CSV 批量新建条目 ───────────────────────
 
-/** 单条 BibTeX 的处理结果 */
+/** 单条导入条目（BibTeX / IEEE CSV）的处理结果 */
 export interface BibtexImportItem {
   /** created 新建 / create 可新建（预览）/ exists 已存在 / duplicate 文件内重复 / invalid 无效 / error 失败 */
   action: 'created' | 'create' | 'exists' | 'duplicate' | 'invalid' | 'error'
-  /** BibTeX 引用键 */
+  /** 条目引用键（BibTeX 原键 / CSV 推导键） */
   key: string
   title: string
   year: number | null
@@ -351,7 +351,7 @@ export interface BibtexImportItem {
   detail?: string
 }
 
-/** BibTeX 批量导入响应（后端 /documents/import-bibtex） */
+/** BibTeX / IEEE CSV 批量导入响应（后端 /documents/import-bibtex） */
 export interface BibtexImportResponse {
   dry_run: boolean
   /** 文件里解析到的条目数 */

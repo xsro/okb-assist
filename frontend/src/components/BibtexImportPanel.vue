@@ -2,9 +2,10 @@
   <section class="bibtex-panel section">
     <header class="panel-head">
       <div class="head-text">
-        <h3 class="panel-title">从 BibTeX 批量新建条目</h3>
+        <h3 class="panel-title">从 BibTeX / IEEE CSV 批量新建条目</h3>
         <p class="panel-desc">
-          选择 <code>.bib</code> 文件（Zotero / JabRef / Google Scholar 导出的都行），按 DOI、标题比对本库，
+          选择 <code>.bib</code> 文件（Zotero / JabRef / Google Scholar 导出的都行）或 IEEE Xplore 导出的
+          <code>.csv</code> 文件（按内容自动识别），按 DOI、标题比对本库，
           只为<strong>库中缺失</strong>的文献新建条目。新建的条目只有元数据、没有 PDF
           （PDF 健康显示「缺失」），之后可在文档管理页上传 / 替换 PDF 再走解析流程。
         </p>
@@ -14,7 +15,7 @@
           ref="fileInput"
           class="file-input"
           type="file"
-          accept=".bib,text/plain"
+          accept=".bib,.csv,text/plain,text/csv"
           @change="onFileSelect"
         />
         <button
@@ -22,7 +23,7 @@
           :disabled="busy"
           @click="fileInput?.click()"
         >
-          {{ fileName ? '重新选择 .bib 文件' : '选择 .bib 文件' }}
+          {{ fileName ? '重新选择文件' : '选择 .bib / .csv 文件' }}
         </button>
       </div>
     </header>
@@ -71,7 +72,7 @@
       </div>
 
       <p v-if="resp.total === 0" class="state-line">
-        没解析到任何条目，请确认这是 BibTeX（<code>.bib</code>）文件。
+        没解析到任何条目，请确认这是 BibTeX（<code>.bib</code>）或 IEEE CSV（<code>.csv</code>）文件。
       </p>
 
       <ul v-if="resp.warnings.length" class="warn-list">
@@ -172,7 +173,7 @@ const { requireToken } = useRequireToken()
 const fileInput = ref<HTMLInputElement>()
 const fileName = ref('')
 const fileSize = ref(0)
-/** `.bib` 原始文本（预览与正式导入复用同一份内容） */
+/** `.bib` / `.csv` 原始文本（预览与正式导入复用同一份内容） */
 const content = ref('')
 const loading = ref(false)
 const importing = ref(false)

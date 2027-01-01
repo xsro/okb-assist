@@ -25,6 +25,7 @@ use crate::services::pdf_meta::{
 };
 use crate::services::image_cache;
 use crate::services::bibtex;
+use crate::services::ieee_csv;
 use crate::services::dup_scan;
 use crate::services::file_state;
 use crate::services::citation::{self, CitationRecord};
@@ -2246,26 +2247,94 @@ async fn register_document_by_path(
 }
 
 
-// ── BibTeX 批量新建条目 ──────────────────────────────────
+// ── BibTeX / IEEE CSV 批量新建条目 ───────────────────────
 
-/// `.bib` 文本内容上限（纯文本，8 MB 足够放下几万条）
+/// 导入文本内容上限（纯文本，8 MB 足够放下几万条）
 const MAX_BIBTEX_BYTES: usize = 8 * 1024 * 1024;
 /// 单次导入处理的条目上限（防止一个巨型文件长时间占住请求）
 const MAX_BIBTEX_ENTRIES: usize = 2000;
 /// 返回给前端的逐条结果上限（超出只给统计，避免响应过大）
 const MAX_BIBTEX_ITEMS: usize = 500;
 
-/// BibTeX 批量导入请求体
+/// 批量导入请求体（BibTeX `.bib` 或 IEEE Xplore 导出的 `.csv`，按内容自动识别）
 #[derive(Debug, Deserialize)]
 pub struct ImportBibtexRequest {
-    /// `.bib` 文件的原始内容
+    /// `.bib` / `.csv` 文件的原始内容
     pub content: String,
     /// `true` = 只预览（不写库）
     #[serde(default)]
     pub dry_run: bool,
 }
 
-/// 批量新建「库里缺失」的条目（来自 BibTeX）。
+/// 批量导入的源格式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportFormat {
+    Bibtex,
+    IeeeCsv,
+}
+
+impl ImportFormat {
+    fn file_ext(self) -> &'static str {
+        match self {
+            ImportFormat::Bibtex => "bib",
+            ImportFormat::IeeeCsv => "csv",
+        }
+    }
+
+    fn origin_label(self) -> &'static str {
+        match self {
+            ImportFormat::Bibtex => "BibTeX",
+            ImportFormat::IeeeCsv => "IEEE CSV",
+        }
+    }
+}
+
+/// 统一后的待处理条目（BibTeX 与 IEEE CSV 共用后续去重/落库逻辑）
+struct ImportEntry {
+    key: String,
+    record: Option<bibtex::BibRecord>,
+}
+
+struct ParsedImport {
+    format: ImportFormat,
+    entries: Vec<ImportEntry>,
+    warnings: Vec<String>,
+    skipped: usize,
+}
+
+/// 按内容自动区分 IEEE CSV 与 BibTeX（CSV 表头里一定有 Document Title + DOI/Authors/Publication Title）
+fn parse_import_content(content: &str) -> ParsedImport {
+    if ieee_csv::looks_like_ieee_csv(content) {
+        let parsed = ieee_csv::parse_ieee_csv(content);
+        ParsedImport {
+            format: ImportFormat::IeeeCsv,
+            entries: parsed
+                .entries
+                .into_iter()
+                .map(|entry| ImportEntry { key: entry.key, record: entry.record })
+                .collect(),
+            warnings: parsed.warnings,
+            skipped: 0,
+        }
+    } else {
+        let parsed = bibtex::parse_bibtex(content);
+        ParsedImport {
+            format: ImportFormat::Bibtex,
+            entries: parsed
+                .entries
+                .iter()
+                .map(|entry| ImportEntry {
+                    key: entry.key.clone(),
+                    record: entry.to_record(),
+                })
+                .collect(),
+            warnings: parsed.warnings,
+            skipped: parsed.skipped,
+        }
+    }
+}
+
+/// 批量新建「库里缺失」的条目（来自 BibTeX 或 IEEE CSV）。
 ///
 /// 只做新建，不改已有文档：命中已有文档（DOI 优先，其次归一化标题）时跳过并回传
 /// `existing_id`。新建出来的文档**没有 PDF**，`pdf_health` 直接标 `missing`、
@@ -2279,14 +2348,14 @@ async fn import_bibtex(
         return resp;
     }
     if data.content.trim().is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"detail": "BibTeX 内容为空"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"detail": "导入内容为空"}))).into_response();
     }
     if data.content.len() > MAX_BIBTEX_BYTES {
         return (
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(json!({
                 "detail": format!(
-                    "BibTeX 文件过大（{} 字节），上限 {} 字节",
+                    "导入文件过大（{} 字节），上限 {} 字节",
                     data.content.len(),
                     MAX_BIBTEX_BYTES
                 )
@@ -2295,7 +2364,7 @@ async fn import_bibtex(
             .into_response();
     }
 
-    let parsed = bibtex::parse_bibtex(&data.content);
+    let parsed = parse_import_content(&data.content);
 
     // 现有库索引：一次读出 id/标题/DOI/年份，之后全在内存里比对
     // （DOI 统一走 `doi_key` 归一化，兼容历史数据里的 `https://doi.org/` 前缀与大小写差异）
@@ -2350,7 +2419,7 @@ async fn import_bibtex(
 
     for entry in parsed.entries.iter().take(MAX_BIBTEX_ENTRIES) {
         processed += 1;
-        let rec = match entry.to_record() {
+        let rec = match entry.record.as_ref() {
             Some(r) => r,
             None => {
                 invalid_count += 1;
@@ -2427,7 +2496,7 @@ async fn import_bibtex(
             continue;
         }
 
-        match insert_bibtex_document(&db, &rec).await {
+        match insert_imported_document(&db, rec, parsed.format).await {
             Ok(id) => {
                 // 新记录立刻进索引：同文件后续条目（同一篇的另一种写法）也能命中
                 if let Some(k) = doi_key(&rec.doi) {
@@ -2574,8 +2643,12 @@ fn match_existing_bibtex_doc(
     None
 }
 
-/// 插入「仅元数据」的文档（来自 BibTeX）：没有 PDF，`pdf_health` 直接标 `missing`。
-async fn insert_bibtex_document(db: &Database, rec: &bibtex::BibRecord) -> Result<i64, String> {
+/// 插入「仅元数据」的文档（来自 BibTeX / IEEE CSV）：没有 PDF，`pdf_health` 直接标 `missing`。
+async fn insert_imported_document(
+    db: &Database,
+    rec: &bibtex::BibRecord,
+    format: ImportFormat,
+) -> Result<i64, String> {
     let now = now_datetime();
     // `authors` / `keywords` 列统一存 `; ` 分隔纯文本（不用 JSON 数组字符串）
     let authors = if rec.authors.is_empty() {
@@ -2595,7 +2668,7 @@ async fn insert_bibtex_document(db: &Database, rec: &bibtex::BibRecord) -> Resul
         rec.publisher.trim().to_string()
     };
     let doi = normalize_doi(&rec.doi);
-    let filename = bibtex_filename(rec);
+    let filename = import_filename(rec, format.file_ext());
     // `bibtex::doc_type_of` 已经产出标准名，这里再归一一次作为双保险（以后改了映射表也不会漏）
     let doc_type = {
         let norm = crate::services::doc_type::normalize(&rec.doc_type);
@@ -2626,7 +2699,7 @@ async fn insert_bibtex_document(db: &Database, rec: &bibtex::BibRecord) -> Resul
             .bind(non_empty_str(&rec.abstract_text))
             .bind(&doc_type)
             .bind(non_empty_str(&rec.language))
-            .bind("未上传 PDF（条目来自 BibTeX 导入）")
+            .bind(format!("未上传 PDF（条目来自 {} 导入）", format.origin_label()))
             // 导入时就知道没有 PDF：直接记下同步时间，三个 size 保持 NULL = 全部 absent
             .bind(&now)
             .bind(&now)
@@ -2646,8 +2719,8 @@ fn non_empty_str(value: &str) -> Option<&str> {
     }
 }
 
-/// 没有 PDF 时用引用键占位（形如 `li2020control.bib`），并去掉路径分隔符等危险字符
-fn bibtex_filename(rec: &bibtex::BibRecord) -> String {
+/// 没有 PDF 时用引用键占位（形如 `li2020control.bib` / `meng2025cooperative.csv`），并去掉路径分隔符等危险字符
+fn import_filename(rec: &bibtex::BibRecord, ext: &str) -> String {
     let base = if !rec.key.trim().is_empty() {
         rec.key.trim().to_string()
     } else {
@@ -2666,9 +2739,9 @@ fn bibtex_filename(rec: &bibtex::BibRecord) -> String {
         .collect();
     let safe = safe.trim().trim_matches('.').to_string();
     if safe.is_empty() {
-        "entry.bib".to_string()
+        format!("entry.{}", ext)
     } else {
-        format!("{}.bib", safe)
+        format!("{}.{}", safe, ext)
     }
 }
 
@@ -5542,9 +5615,9 @@ mod tests {
         };
 
         // 第一次补空洞 3
-        assert_eq!(insert_bibtex_document(&db, &rec).await.unwrap(), 3);
+        assert_eq!(insert_imported_document(&db, &rec, ImportFormat::Bibtex).await.unwrap(), 3);
         // 1–4 已满：下一条按 max(id)+1 追加
-        assert_eq!(insert_bibtex_document(&db, &rec).await.unwrap(), 5);
+        assert_eq!(insert_imported_document(&db, &rec, ImportFormat::Bibtex).await.unwrap(), 5);
     }
 
     fn test_doc(filename: &str) -> Document {

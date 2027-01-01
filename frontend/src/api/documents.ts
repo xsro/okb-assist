@@ -244,7 +244,7 @@ export function registerPath(filePath: string) {
 }
 
 /**
- * BibTeX 批量新建条目。
+ * BibTeX / IEEE CSV 批量新建条目（后端按内容自动识别格式）。
  *
  * `dryRun = true` 只做比对预览（哪些能新建、哪些已存在），不写库；
  * `false` 才真正为「库里缺失」的条目建记录（没有 PDF，`pdf_health = missing`）。
