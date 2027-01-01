@@ -475,6 +475,9 @@ pub struct DocumentOut {
     /// 进程内记录的最近一次失败原因（**不是**数据库记录；前端用它自行推导 `error`）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// 上传者 / 创建者用户 ID
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploaded_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -494,7 +497,7 @@ pub struct RuntimeTaskOut {
 const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(year, '') AS INTEGER) AS year, doi, source, journal, \
     keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
     qdrant_collection, vector_db_id, created_at, updated_at, \
-    pdf_size, md_size, zip_size, pdf_health, pdf_health_message";
+    pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
 
 /// 查询文档已索引的向量数据库列表（仅 indexed 状态）
 async fn indexed_dbs(db: &Database, doc_id: i64) -> Option<Vec<String>> {
@@ -590,6 +593,7 @@ async fn doc_to_out(doc: &Document, settings: &Settings, db: &Database) -> Docum
         vector_db_id: doc.vector_db_id.clone(),
         runtime_task,
         last_error,
+        uploaded_by: doc.uploaded_by.clone(),
         created_at: doc.created_at.clone(),
         updated_at: doc.updated_at.clone(),
     }
@@ -1467,8 +1471,8 @@ async fn insert_document(db: &Database, doc: &Document) -> Result<i64, String> {
     let now = now_datetime();
     let sql = format!(
         "INSERT INTO documents (id, filename, file_hash, title, authors, year, doi, source, journal, \
-         keywords, abstract, category, doc_type, language, i18n, created_at, updated_at) \
-         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+         keywords, abstract, category, doc_type, language, i18n, uploaded_by, created_at, updated_at) \
+         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
         NEXT_GAP_ID_SQL
     );
     insert_with_gap_retry(|| {
@@ -1487,6 +1491,7 @@ async fn insert_document(db: &Database, doc: &Document) -> Result<i64, String> {
             .bind(&doc.doc_type)
             .bind(&doc.language)
             .bind(&doc.i18n)
+            .bind(&doc.uploaded_by)
             .bind(&now)
             .bind(&now)
             .execute(db.pool())
@@ -1626,6 +1631,26 @@ pub(crate) fn parse_extract_mode(raw: &str) -> Option<ExtractMode> {
     }
 }
 
+/// 上传者身份（用户 ID；免鉴权本地来源为 `local`）
+#[derive(Clone, Debug)]
+pub(crate) struct Uploader {
+    pub id: String,
+}
+
+impl Uploader {
+    pub(crate) fn from_principal(principal: &auth::Principal) -> Self {
+        Self {
+            id: principal.user_id.clone(),
+        }
+    }
+
+    pub(crate) fn local() -> Self {
+        Self {
+            id: "local".to_string(),
+        }
+    }
+}
+
 /// 上传核心选项（HTTP 上传与 MCP `upload_pdf` 共用）。
 pub(crate) struct UploadPdfOptions {
     pub filename: String,
@@ -1633,6 +1658,7 @@ pub(crate) struct UploadPdfOptions {
     pub extract_meta: ExtractMode,
     pub doi: Option<String>,
     pub on_duplicate: String,
+    pub uploader: Uploader,
 }
 
 /// 上传核心结果。
@@ -1677,7 +1703,7 @@ pub(crate) async fn ingest_pdf_upload(
     file_hash: String,
     opts: UploadPdfOptions,
 ) -> Result<UploadPdfOutcome, UploadPdfError> {
-    let UploadPdfOptions { filename, force, extract_meta, doi, on_duplicate } = opts;
+    let UploadPdfOptions { filename, force, extract_meta, doi, on_duplicate, uploader } = opts;
     if !filename.to_lowercase().ends_with(".pdf") {
         return Err(UploadPdfError::bad_request("只支持 PDF 文件"));
     }
@@ -1853,6 +1879,7 @@ pub(crate) async fn ingest_pdf_upload(
         zip_size: None,
         pdf_health: None,
         pdf_health_message: None,
+        uploaded_by: Some(uploader.id.clone()),
     };
     fill_meta_fields(&mut doc, &meta);
 
@@ -1897,6 +1924,7 @@ pub(crate) async fn ingest_pdf_upload(
 
 async fn upload_document(
     axum::Extension(role): axum::Extension<auth::Role>,
+    axum::Extension(principal): axum::Extension<auth::Principal>,
     axum::Extension(db): axum::Extension<Arc<Database>>,
     axum::Extension(settings): axum::Extension<Arc<Settings>>,
     mut multipart: axum::extract::Multipart,
@@ -2015,6 +2043,7 @@ async fn upload_document(
         extract_meta,
         doi: doi_field,
         on_duplicate,
+        uploader: Uploader::from_principal(&principal),
     };
     let outcome = match ingest_pdf_upload(
         &db,
@@ -2151,6 +2180,7 @@ pub struct RegisterByPath {
 
 async fn register_document_by_path(
     axum::Extension(role): axum::Extension<auth::Role>,
+    axum::Extension(principal): axum::Extension<auth::Principal>,
     axum::Extension(db): axum::Extension<Arc<Database>>,
     axum::Extension(settings): axum::Extension<Arc<Settings>>,
     Json(data): Json<RegisterByPath>,
@@ -2193,6 +2223,7 @@ async fn register_document_by_path(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "document.pdf".to_string());
 
+    let uploader = Uploader::from_principal(&principal);
     let mut doc = Document {
         id: 0,
         filename,
@@ -2220,6 +2251,7 @@ async fn register_document_by_path(
         zip_size: None,
         pdf_health: None,
         pdf_health_message: None,
+        uploaded_by: Some(uploader.id),
     };
     fill_meta_fields(&mut doc, &meta);
 
@@ -2341,12 +2373,14 @@ fn parse_import_content(content: &str) -> ParsedImport {
 /// 状态保持 `uploaded`（上传 PDF 后即可走解析流水线）。
 async fn import_bibtex(
     axum::Extension(role): axum::Extension<auth::Role>,
+    axum::Extension(principal): axum::Extension<auth::Principal>,
     axum::Extension(db): axum::Extension<Arc<Database>>,
     Json(data): Json<ImportBibtexRequest>,
 ) -> Response {
     if let Err(resp) = auth::assert_role(&role, &["admin", "view-upload"]) {
         return resp;
     }
+    let uploader = Uploader::from_principal(&principal);
     if data.content.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, Json(json!({"detail": "导入内容为空"}))).into_response();
     }
@@ -2496,7 +2530,7 @@ async fn import_bibtex(
             continue;
         }
 
-        match insert_imported_document(&db, rec, parsed.format).await {
+        match insert_imported_document(&db, rec, parsed.format, &uploader).await {
             Ok(id) => {
                 // 新记录立刻进索引：同文件后续条目（同一篇的另一种写法）也能命中
                 if let Some(k) = doi_key(&rec.doi) {
@@ -2648,6 +2682,7 @@ async fn insert_imported_document(
     db: &Database,
     rec: &bibtex::BibRecord,
     format: ImportFormat,
+    uploader: &Uploader,
 ) -> Result<i64, String> {
     let now = now_datetime();
     // `authors` / `keywords` 列统一存 `; ` 分隔纯文本（不用 JSON 数组字符串）
@@ -2682,8 +2717,8 @@ async fn insert_imported_document(
     // 复用最小可用 ID（与上传/登记路径一致）：空号在 INSERT 语句内计算，并发安全
     let sql = format!(
         "INSERT INTO documents (id, filename, title, authors, year, doi, source, journal, keywords, abstract, \
-         doc_type, language, pdf_health, pdf_health_message, fs_synced_at, created_at, updated_at) \
-         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'missing', ?, ?, ?, ?",
+         doc_type, language, pdf_health, pdf_health_message, fs_synced_at, created_at, updated_at, uploaded_by) \
+         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'missing', ?, ?, ?, ?, ?",
         NEXT_GAP_ID_SQL
     );
     insert_with_gap_retry(|| {
@@ -2704,6 +2739,7 @@ async fn insert_imported_document(
             .bind(&now)
             .bind(&now)
             .bind(&now)
+            .bind(&uploader.id)
             .execute(db.pool())
     })
     .await
@@ -5615,9 +5651,9 @@ mod tests {
         };
 
         // 第一次补空洞 3
-        assert_eq!(insert_imported_document(&db, &rec, ImportFormat::Bibtex).await.unwrap(), 3);
+        assert_eq!(insert_imported_document(&db, &rec, ImportFormat::Bibtex, &Uploader::local()).await.unwrap(), 3);
         // 1–4 已满：下一条按 max(id)+1 追加
-        assert_eq!(insert_imported_document(&db, &rec, ImportFormat::Bibtex).await.unwrap(), 5);
+        assert_eq!(insert_imported_document(&db, &rec, ImportFormat::Bibtex, &Uploader::local()).await.unwrap(), 5);
     }
 
     fn test_doc(filename: &str) -> Document {
@@ -5648,6 +5684,7 @@ mod tests {
             zip_size: None,
             pdf_health: None,
             pdf_health_message: None,
+            uploaded_by: None,
         }
     }
 

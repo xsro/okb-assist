@@ -88,6 +88,12 @@
             </span>
           </td>
         </tr>
+        <tr>
+          <th>上传者</th>
+          <td :title="doc?.uploaded_by ? `用户 ID：${doc.uploaded_by}` : ''">
+            {{ uploaderLabel(doc?.uploaded_by) }}
+          </td>
+        </tr>
         <tr><th>创建时间</th><td>{{ doc?.created_at }}</td></tr>
         <tr><th>更新时间</th><td>{{ doc?.updated_at }}</td></tr>
         </template>
@@ -202,6 +208,12 @@
                 class="index-db-tag"
               >{{ dbId }}</span>
             </span>
+          </span>
+        </div>
+        <div class="info-row">
+          <span class="info-label">上传者</span>
+          <span class="info-value" :title="doc?.uploaded_by ? `用户 ID：${doc.uploaded_by}` : ''">
+            {{ uploaderLabel(doc?.uploaded_by) }}
           </span>
         </div>
         <div class="info-row">
@@ -349,6 +361,12 @@ function goLogin() {
 
 /** 状态由前端推导（后端只给文件事实与运行时字段） */
 const derivedStatus = computed(() => (doc.value ? deriveDocStatus(doc.value) : null))
+
+/** 上传者展示：本地免鉴权来源显示为「局域网用户」，其余直接显示用户 ID */
+function uploaderLabel(value?: string | null): string {
+  if (!value) return '-'
+  return value === 'local' ? '局域网用户' : value
+}
 
 const openingPdf = ref(false)
 /** 页内 PDF 预览（InlinePdfViewer）开关 */

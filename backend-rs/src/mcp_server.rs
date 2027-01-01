@@ -20,6 +20,7 @@ use crate::paths;
 use crate::routers::documents::{
     get_or_create_alias, ingest_pdf_upload, parse_extract_mode, stage_pdf_from_bytes,
     stage_pdf_from_path, sync_doc_file_sizes, write_atomic, UploadPdfOptions, UploadPdfOutcome,
+    Uploader,
 };
 use crate::services::grep_search::{grep_search as do_grep, parse_doc_ids, GrepQuery, MatchMode};
 
@@ -29,7 +30,7 @@ use crate::services::grep_search::{grep_search as do_grep, parse_doc_ids, GrepQu
 const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(TRIM(year), '') AS INTEGER) AS year, doi, source, journal, \
      keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
      qdrant_collection, vector_db_id, created_at, updated_at, \
-     pdf_size, md_size, zip_size, pdf_health, pdf_health_message";
+     pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
 
 /// 分页 offset 上限（防止恶意大 offset 导致全表扫描）。
 const MAX_OFFSET: i64 = 10000;
@@ -48,11 +49,13 @@ pub struct McpServer {
     /// 调用方角色。写类工具（Markdown 编辑）仅 `admin` 可见且可用，
     /// 非 admin 连 `tools/list` 里都看不到它们。
     role: Role,
+    /// 调用方身份（`upload_pdf` 写入 uploaded_by 用）
+    uploader: Uploader,
 }
 
 impl McpServer {
-    pub fn new(db: Arc<Database>, settings: Arc<Settings>, role: Role) -> Self {
-        Self { db, settings, role }
+    pub fn new(db: Arc<Database>, settings: Arc<Settings>, role: Role, uploader: Uploader) -> Self {
+        Self { db, settings, role, uploader }
     }
 
     /// 是否允许使用写类工具（当前仅 `admin`）。
@@ -1666,6 +1669,7 @@ impl McpServer {
             extract_meta,
             doi,
             on_duplicate,
+            uploader: self.uploader.clone(),
         };
         let outcome = match ingest_pdf_upload(
             &self.db,
@@ -2526,6 +2530,7 @@ pub async fn mcp_stream_handler(
     // 未启用用户体系（库里没有任何用户）时视为单机模式，等同 admin。
     let auth_enabled = user_store.user_count() > 0;
     let mut caller_role = crate::auth::Role::Admin;
+    let mut caller_uploader = Uploader::local();
     if auth_enabled {
         let token = crate::auth::extract_token_from_headers(&headers);
 
@@ -2590,9 +2595,10 @@ pub async fn mcp_stream_handler(
 
         // 写类工具（Markdown 编辑）按调用方角色放行，仅 admin 可用
         caller_role = principal.role.clone();
+        caller_uploader = Uploader::from_principal(&principal);
     }
 
-    let server = McpServer::new(db, settings, caller_role);
+    let server = McpServer::new(db, settings, caller_role, caller_uploader);
 
     // JSON-RPC 解析
     let req: Value = match serde_json::from_str(&body) {

@@ -38,7 +38,7 @@ use crate::utils::{absolute_path, now_iso};
 const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(TRIM(year), '') AS INTEGER) AS year, doi, source, journal, \
     keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
     qdrant_collection, vector_db_id, created_at, updated_at, \
-    pdf_size, md_size, zip_size, pdf_health, pdf_health_message";
+    pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
 
 /// 默认 Qdrant user id（无鉴权）
 const QDRANT_USER_ID: i64 = 0;

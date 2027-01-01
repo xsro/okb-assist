@@ -32,6 +32,7 @@ use crate::auth;
 use crate::config::Settings;
 use crate::database::Database;
 use crate::mcp_server::McpServer;
+use crate::routers::documents::Uploader;
 use crate::services::chat_store;
 use crate::services::llm::{parse_text_tool_calls, text_tool_prompt, ChatMessage, LlmClient, ToolCall, ToolMode};
 
@@ -167,6 +168,7 @@ async fn list_models(
 /// `GET /assist/api/chat/tools` —— 可被模型调用的 MCP 工具清单
 async fn list_tools(
     Extension(role): Extension<auth::Role>,
+    Extension(principal): Extension<auth::Principal>,
     Extension(settings): Extension<Arc<Settings>>,
     Extension(db): Extension<Arc<Database>>,
 ) -> Response {
@@ -174,7 +176,7 @@ async fn list_tools(
         return resp;
     }
 
-    let mcp = McpServer::new(db, settings, role.clone());
+    let mcp = McpServer::new(db, settings, role.clone(), Uploader::from_principal(&principal));
     let tools = mcp.list_tools().await;
     let names: Vec<Value> = tools
         .iter()
@@ -196,6 +198,7 @@ async fn list_tools(
 /// `POST /assist/api/chat` —— 多轮对话生成（非流式，可选工具调用）
 async fn chat(
     Extension(role): Extension<auth::Role>,
+    Extension(principal): Extension<auth::Principal>,
     Extension(settings): Extension<Arc<Settings>>,
     Extension(db): Extension<Arc<Database>>,
     Json(body): Json<ChatRequest>,
@@ -228,7 +231,7 @@ async fn chat(
     let client = endpoint.client();
 
     // 工具集（本系统 MCP 工具；写类工具仅 admin 可见）
-    let mcp = McpServer::new(db, settings.clone(), role.clone());
+    let mcp = McpServer::new(db, settings.clone(), role.clone(), Uploader::from_principal(&principal));
     let tools: Vec<Value> = if body.tools && max_tool_rounds > 0 {
         mcp.list_tools().await
     } else {

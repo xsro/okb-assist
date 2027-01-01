@@ -119,6 +119,8 @@ pub struct Document {
     pub pdf_health: Option<String>,
     /// 健康检查原因
     pub pdf_health_message: Option<String>,
+    /// 文献上传者 / 创建者用户 ID（免鉴权本地来源为 `local`）
+    pub uploaded_by: Option<String>,
 }
 
 impl Document {

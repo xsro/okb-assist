@@ -104,6 +104,7 @@ impl Database {
                 zip_size INTEGER,
                 pdf_health TEXT,
                 pdf_health_message TEXT,
+                uploaded_by TEXT,
                 created_at TEXT DEFAULT (datetime('now')),
                 updated_at TEXT DEFAULT (datetime('now'))
             )
@@ -189,11 +190,22 @@ impl Database {
                 "i18n",
                 "ALTER TABLE documents ADD COLUMN i18n TEXT",
             ),
+            (
+                "uploaded_by",
+                "ALTER TABLE documents ADD COLUMN uploaded_by TEXT",
+            ),
         ] {
             if !Self::has_column(&self.pool, "documents", column).await? {
                 sqlx::query(ddl).execute(&self.pool).await?;
                 tracing::info!("数据库迁移：documents 表补列 {}", column);
             }
+        }
+        // 清理已废弃的 uploaded_by_name 列（上传者只保留 uploaded_by 一列）
+        if Self::has_column(&self.pool, "documents", "uploaded_by_name").await? {
+            sqlx::query("ALTER TABLE documents DROP COLUMN uploaded_by_name")
+                .execute(&self.pool)
+                .await?;
+            tracing::info!("数据库迁移：documents 表删除废弃列 uploaded_by_name");
         }
 
         // ── 双语字段迁移（`*_en` 五列 → 单列 `i18n` JSON）──────────────

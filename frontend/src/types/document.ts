@@ -76,6 +76,8 @@ export interface Document {
   pdf_health?: string | null
   /** 健康检查原因 */
   pdf_health_message?: string | null
+  /** 上传者 / 创建者用户 ID（免鉴权本地来源为 `local`） */
+  uploaded_by?: string | null
   created_at: string
   updated_at: string
   has_markdown: boolean
