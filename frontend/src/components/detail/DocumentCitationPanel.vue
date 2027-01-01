@@ -46,6 +46,7 @@ import { computed, ref, watch } from 'vue'
 import CollapsiblePanel from '@/components/CollapsiblePanel.vue'
 import { getCitation } from '@/api/documents'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { CitationFormat, CitationResponse } from '@/types/document'
 
 const FORMATS: { value: CitationFormat; label: string }[] = [
@@ -116,8 +117,7 @@ async function fetchCitation(fmt: CitationFormat) {
   try {
     data.value = await getCitation(props.docId, fmt, 'auto')
   } catch (e) {
-    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || '引用条目生成失败'
+    error.value = apiErrorMessage(e, '引用条目生成失败')
   } finally {
     loading.value = false
   }

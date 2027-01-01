@@ -211,6 +211,7 @@ import type { Note, NoteMeta, NotePayload, NotePermission, NotePermissionOption 
 import { useToast } from '@/composables/useToast'
 import { useDebounce } from '@/composables/useDebounce'
 import { useResponsive } from '@/composables/useResponsive'
+import { apiErrorMessage } from '@/utils/apiError'
 
 import { linkifyOkbRefs } from '@/utils/okbRef'
 import { extractMarkdownHeadings } from '@/utils/markdownOutline'
@@ -473,8 +474,7 @@ function permissionDesc(value: NotePermission | string): string {
 }
 
 function errorDetail(e: unknown, fallback: string): string {
-  const err = e as { response?: { data?: { detail?: string } } }
-  return err.response?.data?.detail || fallback
+  return apiErrorMessage(e, fallback)
 }
 
 /** RFC3339 / SQLite 时间 → 本地 `YYYY-MM-DD HH:mm` */
@@ -707,7 +707,7 @@ async function save(force: boolean) {
     const err = e as { response?: { status?: number; data?: { detail?: string } } }
     if (err.response?.status === 409) {
       conflict.value = true
-      showError(err.response.data?.detail || '笔记已被他人修改，请重新载入后再保存')
+      showError(apiErrorMessage(e, '笔记已被他人修改，请重新载入后再保存'))
     } else {
       showError(errorDetail(e, '保存失败'))
     }

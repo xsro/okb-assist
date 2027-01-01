@@ -20,6 +20,7 @@ import { ref, onMounted } from 'vue'
 import { getQdrantCollections } from '@/api/admin'
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
+import { apiErrorMessage } from '@/utils/apiError'
 
 const { showError } = useToast()
 const { requireToken } = useRequireToken()
@@ -30,8 +31,8 @@ async function load() {
   try {
     const res = await getQdrantCollections()
     collections.value = res.collections
-  } catch {
-    showError('加载失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '加载失败'))
   }
 }
 

@@ -91,6 +91,7 @@ import { computed, ref, watch } from 'vue'
 import CollapsiblePanel from '@/components/CollapsiblePanel.vue'
 import { getPdfInfo } from '@/api/documents'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { PdfInfoResponse } from '@/types/document'
 
 const props = defineProps<{ docId: number }>()
@@ -248,8 +249,7 @@ async function load() {
   try {
     data.value = await getPdfInfo(props.docId)
   } catch (e) {
-    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || 'PDF 元信息加载失败'
+    error.value = apiErrorMessage(e, 'PDF 元信息加载失败')
   } finally {
     loading.value = false
   }

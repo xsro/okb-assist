@@ -75,6 +75,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { getServiceConfig, updateServiceConfig, reloadConfig } from '@/api/config'
 import { getServiceStatus } from '@/api/admin'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { ServiceConfig } from '@/types/config'
 import BaseUrlSection from '@/components/config/BaseUrlSection.vue'
 import PdfEngineSection from '@/components/config/PdfEngineSection.vue'
@@ -171,8 +172,8 @@ async function load() {
     }
     originalConfig.value = JSON.parse(JSON.stringify(config.value))
     await syncServiceStatus()
-  } catch {
-    showError('加载配置失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '加载配置失败'))
   }
 }
 
@@ -222,8 +223,7 @@ async function save() {
     await syncServiceStatus()
   } catch (e: any) {
     // 服务端的校验信息（如「别名 TRO 重复」）比笼统的「保存失败」有用得多
-    const detail = e?.response?.data?.detail
-    showError(detail ? `保存失败：${detail}` : '保存失败')
+    showError(`保存失败：${apiErrorMessage(e, '未知错误')}`)
   }
 }
 
@@ -232,8 +232,8 @@ async function reload() {
     await reloadConfig()
     showSuccess('已重载配置')
     await load()
-  } catch {
-    showError('重载失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '重载失败'))
   }
 }
 

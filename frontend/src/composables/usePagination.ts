@@ -1,4 +1,5 @@
 import { ref, computed } from 'vue'
+import { apiErrorMessage } from '@/utils/apiError'
 
 /** 分页逻辑复用 composable */
 export function usePagination<T>(
@@ -37,7 +38,7 @@ export function usePagination<T>(
       items.value = res.items
       total.value = res.total
     } catch (e) {
-      error.value = e instanceof Error ? e.message : '加载失败'
+      error.value = apiErrorMessage(e, '加载失败')
       items.value = []
     } finally {
       loading.value = false

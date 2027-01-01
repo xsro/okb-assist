@@ -182,6 +182,7 @@ import { onMounted, ref, computed } from 'vue'
 import { getDuplicateScan, runDuplicateScan, mergeDocuments } from '@/api/documents'
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
+import { apiErrorMessage } from '@/utils/apiError'
 import type {
   Document,
   DuplicateScanRecord,
@@ -414,8 +415,8 @@ async function loadRecord() {
       applyRecord(res.result)
       stale.value = !!res.stale
     }
-  } catch {
-    showError('载入上次检测结果失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '载入上次检测结果失败'))
   } finally {
     recordLoading.value = false
   }
@@ -447,8 +448,8 @@ async function runScan(): Promise<boolean> {
       `比较完成：标题相似 ${res.result.title.total_groups} 组 · DOI 重复 ${res.result.doi.total_groups} 组`
     )
     return true
-  } catch {
-    showError('重复比较失败，请查看日志')
+  } catch (e) {
+    showError(apiErrorMessage(e, '重复比较失败，请查看日志'))
     return false
   } finally {
     scanning.value = false
@@ -463,8 +464,8 @@ async function mergeInto(group: GroupView, target: Document, sources: Document[]
     const res = await mergeDocuments(target.id, ids)
     if (res.detail) showSuccess(res.detail)
     return true
-  } catch {
-    showError(`组「${group.label}」合并失败（目标 ${target.id}）`)
+  } catch (e) {
+    showError(`${apiErrorMessage(e, `组「${group.label}」合并失败（目标 ${target.id}）`)}`)
     return false
   }
 }

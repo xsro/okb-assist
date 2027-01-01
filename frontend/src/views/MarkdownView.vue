@@ -250,6 +250,7 @@ import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
 import { useResponsive } from '@/composables/useResponsive'
 import { useTokenStore } from '@/stores/token'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { TocItem, ChunkInfo } from '@/types/document'
 
 const MarkdownViewer = defineAsyncComponent(() =>
@@ -647,7 +648,7 @@ async function load() {
       requestAnimationFrame(() => requestAnimationFrame(doScroll))
     }
   } catch (err: any) {
-    error.value = err?.message || '加载失败'
+    error.value = apiErrorMessage(err, '加载失败')
     showError(error.value)
   } finally {
     loading.value = false

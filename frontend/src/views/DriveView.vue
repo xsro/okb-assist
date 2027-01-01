@@ -229,6 +229,7 @@ import {
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { useToast } from '@/composables/useToast'
 import { useTokenStore } from '@/stores/token'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { DriveEntry, DriveListResponse, DriveScope, DriveSummary } from '@/types/drive'
 
 const toast = useToast()
@@ -313,8 +314,7 @@ function iconFor(ext: string): string {
 }
 
 function errDetail(e: unknown, fallback: string): string {
-  const err = e as { response?: { data?: { detail?: string } } }
-  return err.response?.data?.detail || fallback
+  return apiErrorMessage(e, fallback)
 }
 
 function downloadUrl(name: string): string {

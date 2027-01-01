@@ -149,6 +149,7 @@ import { reactive, ref } from 'vue'
 import type { MinerUConfig } from '@/types/config'
 import { testService } from '@/api/config'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 
 const { showError, showToast } = useToast()
 
@@ -246,8 +247,8 @@ async function test(idx: number) {
     })
     statuses[idx] = { status: res.status, detail: res.detail }
     showToast(res.detail, res.status === 'connected' ? 'success' : 'error')
-  } catch {
-    showError('连接测试失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '连接测试失败'))
   } finally {
     testing[idx] = false
   }

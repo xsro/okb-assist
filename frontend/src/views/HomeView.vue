@@ -298,6 +298,7 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import QueryBuilder from '@/components/QueryBuilder.vue'
 import ErrorBoundary from '@/components/ErrorBoundary.vue'
 import { docTypeLabel } from '@/utils/docType'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { CitationFormat, Document } from '@/types/document'
 import {
   parseWosQuery,
@@ -329,7 +330,7 @@ async function openPdf(id: number) {
     const { url } = await getFileAlias(id)
     window.open(url, '_blank')
   } catch (e) {
-    showError('获取 PDF 链接失败')
+    showError(apiErrorMessage(e, '获取 PDF 链接失败'))
   }
 }
 
@@ -418,8 +419,7 @@ async function copyCitation(doc: Document, format: CitationFormat) {
     }
     showSuccess(format === 'bibtex' ? '已复制 BibTeX 引用条目' : '已复制 GB/T 7714 引用条目')
   } catch (e) {
-    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    showError(detail || '引用条目生成失败')
+    showError(apiErrorMessage(e, '引用条目生成失败'))
   } finally {
     copyingKey.value = ''
   }

@@ -195,6 +195,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useTokenStore } from '@/stores/token'
 import type { SavedAccount } from '@/api/client'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 
 type Tab = 'login' | 'register' | 'token'
 
@@ -340,8 +341,7 @@ function redirectAfterLogin() {
 }
 
 function message(e: unknown): string {
-  const err = e as { response?: { data?: { detail?: string } } }
-  return err.response?.data?.detail || '请求失败，请稍后重试'
+  return apiErrorMessage(e, '请求失败，请稍后重试')
 }
 
 async function doLogin() {

@@ -468,12 +468,18 @@ async function startUpload() {
   uploadSpeed.value = 0
 
   const failed = queue.value.filter((i) => i.status === 'error')
+  const first = failed[0]
+  const firstWithDetail = first
+    ? first.errorDetail
+      ? `${first.error || '上传失败'}（${first.errorDetail}）`
+      : first.error
+    : ''
   if (failed.length === 0) {
     showSuccess('全部上传完成')
   } else if (failed.length === 1) {
-    showError(`上传失败：${failed[0].error}`)
+    showError(`上传失败：${firstWithDetail}`)
   } else {
-    showError(`${failed.length} 个文件上传失败，首个问题：${failed[0].error}`)
+    showError(`${failed.length} 个文件上传失败，首个问题：${firstWithDetail}`)
   }
 }
 </script>

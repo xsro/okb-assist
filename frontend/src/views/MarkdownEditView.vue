@@ -118,6 +118,7 @@ import { getMarkdown, saveMarkdownLines } from '@/api/documents'
 import type { MarkdownResponse } from '@/types/document'
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
+import { apiErrorMessage } from '@/utils/apiError'
 import AceEditor from '@/components/AceEditor.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 
@@ -252,7 +253,7 @@ function applyLoaded(res: MarkdownResponse, requestedCount: number | null) {
 
 function handleLoadError(err: any) {
   const status = err?.response?.status
-  const detail = err?.response?.data?.detail || err?.message || '加载失败'
+  const detail = apiErrorMessage(err, '加载失败')
   if (status === 404) {
     errorTitle.value = 'Markdown 不存在'
     loadError.value = `${detail}（文档 #${docId.value || '?'}）`
@@ -362,12 +363,12 @@ async function save() {
     showSuccess(`已保存第 ${rangeText.value} 行`)
   } catch (err: any) {
     const status = err?.response?.status
-    const detail = err?.response?.data?.detail
+    const detail = apiErrorMessage(err, '保存失败')
     if (status === 409) {
       conflict.value = true
-      showError(detail || '文件已被其它操作修改，请重新加载后再保存')
+      showError(detail)
     } else {
-      showError(detail || err?.message || '保存失败')
+      showError(detail)
     }
   } finally {
     saving.value = false

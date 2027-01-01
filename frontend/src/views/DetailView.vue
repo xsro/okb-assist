@@ -266,6 +266,7 @@ import StatusBadge from '@/components/StatusBadge.vue'
 import { deriveDocStatus } from '@/utils/docStatus'
 import { docTypeLabelWithValue } from '@/utils/docType'
 import { langLabel } from '@/utils/lang'
+import { apiErrorMessage } from '@/utils/apiError'
 import DocumentMentions from '@/components/detail/DocumentMentions.vue'
 import DocumentPdfInfoPanel from '@/components/detail/DocumentPdfInfoPanel.vue'
 import InlinePdfViewer from '@/components/InlinePdfViewer.vue'
@@ -399,8 +400,8 @@ async function openPdf() {
   try {
     const { url } = await getFileAlias(doc.value.id)
     window.open(url, '_blank')
-  } catch {
-    showError('无法打开 PDF')
+  } catch (e) {
+    showError(apiErrorMessage(e, '无法打开 PDF'))
   } finally {
     openingPdf.value = false
   }
@@ -439,8 +440,8 @@ async function load() {
   try {
     const result = await getDocument(id)
     if (seq === loadSeq) doc.value = result
-  } catch {
-    if (seq === loadSeq) showError('加载失败')
+  } catch (e) {
+    if (seq === loadSeq) showError(apiErrorMessage(e, '加载失败'))
   }
 }
 

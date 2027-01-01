@@ -56,6 +56,7 @@ import { computed, ref } from 'vue'
 import CollapsiblePanel from '@/components/CollapsiblePanel.vue'
 import { getTexSource, prepareTexSource, readTexSource } from '@/api/documents'
 import { useTokenStore } from '@/stores/token'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { TexSourceResponse, TexSourcePage } from '@/types/document'
 
 const props = defineProps<{ docId: number }>()
@@ -92,8 +93,7 @@ async function load(action: keyof typeof actions, lineStart = 0) {
     start.value = lineStart
     page.value = await readTexSource(props.docId, path.value, lineStart, pageSize)
   } catch (e) {
-    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || `${busy.value}失败`
+    error.value = apiErrorMessage(e, `${busy.value}失败`)
   } finally {
     busy.value = ''
   }

@@ -202,6 +202,7 @@ import type {
   ChatToolMode
 } from '@/types/chat'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import { useTokenStore } from '@/stores/token'
 
 const { showError, showInfo, showSuccess } = useToast()
@@ -267,7 +268,7 @@ async function loadModels() {
   } catch (e) {
     const err = e as { response?: { data?: { detail?: string }; status?: number }; message?: string }
     models.value = []
-    loadError.value = err.response?.data?.detail || err.message || '请求失败'
+    loadError.value = apiErrorMessage(err, '请求失败')
   }
 }
 
@@ -406,7 +407,7 @@ async function loadSessions() {
     sessions.value = res.sessions
   } catch (e) {
     const err = e as { response?: { data?: { detail?: string } }; message?: string }
-    showError(err.response?.data?.detail || err.message || '加载会话列表失败')
+    showError(apiErrorMessage(err, '加载会话列表失败'))
     sessions.value = []
   } finally {
     historyLoading.value = false
@@ -441,7 +442,7 @@ async function save() {
     if (historyOpen.value) await loadSessions()
   } catch (e) {
     const err = e as { response?: { data?: { detail?: string } }; message?: string }
-    showError(err.response?.data?.detail || err.message || '保存会话失败')
+    showError(apiErrorMessage(err, '保存会话失败'))
   } finally {
     saving.value = false
   }
@@ -473,7 +474,7 @@ async function openSession(id: string) {
     showError(
       err.response?.status === 403
         ? '无权访问该会话'
-        : err.response?.data?.detail || err.message || '打开会话失败'
+        : apiErrorMessage(err, '打开会话失败')
     )
   }
 }
@@ -492,7 +493,7 @@ async function removeSession(s: ChatSessionMeta) {
     showInfo('会话已删除')
   } catch (e) {
     const err = e as { response?: { data?: { detail?: string } }; message?: string }
-    showError(err.response?.data?.detail || err.message || '删除会话失败')
+    showError(apiErrorMessage(err, '删除会话失败'))
   }
 }
 
@@ -562,7 +563,7 @@ async function send() {
     if (err.code === 'ERR_CANCELED') {
       showInfo('已停止生成')
     } else {
-      showError(err.response?.data?.detail || err.message || '请求失败')
+      showError(apiErrorMessage(err, '请求失败'))
     }
   } finally {
     controller = null

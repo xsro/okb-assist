@@ -185,6 +185,7 @@ import {
 } from '@/api/drive'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { AdminDriveFolder, AdminDriveQuotaRow, AdminDriveSettings } from '@/types/drive'
 
 const toast = useToast()
@@ -225,8 +226,7 @@ function formatTime(v?: string): string {
 }
 
 function errDetail(e: unknown, fallback: string): string {
-  const err = e as { response?: { data?: { detail?: string } } }
-  return err.response?.data?.detail || fallback
+  return apiErrorMessage(e, fallback)
 }
 
 async function loadAll() {

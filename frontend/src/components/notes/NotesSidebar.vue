@@ -35,6 +35,7 @@ import { computed, ref, watch } from 'vue'
 import { listNotes } from '@/api/notes'
 import { useToast } from '@/composables/useToast'
 import { useDebounce } from '@/composables/useDebounce'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { NoteMeta, NotePermissionOption } from '@/types/notes'
 
 defineProps<{ current?: number; busy: boolean }>()
@@ -81,8 +82,8 @@ async function reload(more = false) {
     items.value = more ? [...items.value, ...res.notes.filter(n => !known.has(n.id))] : res.notes
     offset.value = res.offset + res.count
     total.value = res.total
-  } catch {
-    if (request === seq) showError('加载笔记列表失败，请刷新重试')
+  } catch (e) {
+    if (request === seq) showError(apiErrorMessage(e, '加载笔记列表失败，请刷新重试'))
   } finally {
     if (request === seq) loading.value = false
   }

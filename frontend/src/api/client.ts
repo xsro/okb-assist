@@ -1,4 +1,5 @@
 import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios'
+import { enrichApiError } from '@/utils/apiError'
 
 // ── Token 管理 ──────────────────────────────────────────
 
@@ -123,6 +124,8 @@ const AUTH_ENDPOINTS_WITHOUT_REDIRECT = [
 client.interceptors.response.use(
   (response: AxiosResponse) => response,
   (error: unknown) => {
+    // 统一给 Axios 错误补上「方法 + URL + 状态码 + 服务端详情」，前端日志才能看到具体请求
+    enrichApiError(error)
     const axiosError = error as { config?: { url?: string }; response?: { status?: number } }
     if (axiosError.response?.status === 401) {
       const url = axiosError.config?.url || ''

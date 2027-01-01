@@ -154,6 +154,7 @@ import { importBibtex } from '@/api/documents'
 import type { BibtexImportItem, BibtexImportResponse } from '@/types/document'
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
+import { apiErrorMessage } from '@/utils/apiError'
 
 /** 后端上限（`MAX_BIBTEX_BYTES`），超了本地先拦一道 */
 const MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -245,7 +246,7 @@ async function runPreview() {
     }
   } catch (e: any) {
     resp.value = null
-    errorText.value = e?.response?.data?.detail || e?.message || '解析失败'
+    errorText.value = apiErrorMessage(e, '解析失败')
   } finally {
     loading.value = false
   }
@@ -268,7 +269,7 @@ async function doImport() {
       showSuccess('没有需要新建的条目')
     }
   } catch (e: any) {
-    errorText.value = e?.response?.data?.detail || e?.message || '导入失败'
+    errorText.value = apiErrorMessage(e, '导入失败')
     showError(errorText.value)
   } finally {
     importing.value = false

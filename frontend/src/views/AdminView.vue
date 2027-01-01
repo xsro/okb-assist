@@ -308,6 +308,7 @@ import {
 import { startBatchParse, startBatchExtract } from '@/api/pipeline'
 import { usePipelineStore } from '@/stores/pipeline'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import StatusBadge from '@/components/StatusBadge.vue'
 import type { ActiveTask } from '@/types/pipeline'
 import type { PdfHealthOverview, SystemStats } from '@/api/admin'
@@ -478,7 +479,7 @@ async function load() {
     const s = await getStats()
     stats.value = s
   } catch (e) {
-    showError('加载失败')
+    showError(apiErrorMessage(e, '加载失败'))
   }
 }
 
@@ -487,8 +488,8 @@ async function loadPdfHealth() {
   healthLoading.value = true
   try {
     health.value = await getPdfHealthOverview()
-  } catch {
-    showError('PDF 健康数据加载失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, 'PDF 健康数据加载失败'))
   } finally {
     healthLoading.value = false
   }
@@ -504,8 +505,8 @@ async function batchExtractHeuristic() {
   try {
     const res = await startBatchExtract('heuristic')
     showSuccess(res.detail || '批量启发式抽取已开始')
-  } catch {
-    showError('批量启发式抽取提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '批量启发式抽取提交失败'))
   }
 }
 
@@ -514,8 +515,8 @@ async function batchParse() {
   try {
     const res = await startBatchParse()
     showInfo(res.detail)
-  } catch {
-    showError('批量解析提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '批量解析提交失败'))
   }
 }
 
@@ -525,8 +526,8 @@ async function recalcHashes() {
     const res = await recalculateHashes()
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
-  } catch {
-    showError('哈希重算提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '哈希重算提交失败'))
   }
 }
 
@@ -536,8 +537,8 @@ async function checkPdfHealthBatch() {
     const res = await checkPdfHealth()
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
-  } catch {
-    showError('PDF 健康检查提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, 'PDF 健康检查提交失败'))
   }
 }
 
@@ -546,8 +547,8 @@ async function dedup() {
   try {
     const res = await deduplicateDocuments()
     showToast(res.detail, 'success')
-  } catch {
-    showError('文献去重失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '文献去重失败'))
   }
 }
 
@@ -560,8 +561,8 @@ async function doSyncFileSizes() {
   try {
     const res = await syncFileSizes()
     showToast(res.detail, 'success')
-  } catch {
-    showError('同步文件信息失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '同步文件信息失败'))
   }
 }
 
@@ -571,8 +572,8 @@ async function syncMissingFileSizes() {
   try {
     const res = await syncFileSizes({ onlyMissing: true })
     showToast(res.detail, 'success')
-  } catch {
-    showError('补充文件大小失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '补充文件大小失败'))
   }
 }
 
@@ -583,8 +584,8 @@ async function fillMissingCrossref() {
     const res = await fillCrossref({ onlyMissing: true })
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
-  } catch {
-    showError('网络元数据补齐提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '网络元数据补齐提交失败'))
   }
 }
 
@@ -595,8 +596,8 @@ async function fillAllCrossref() {
     const res = await fillCrossref()
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
-  } catch {
-    showError('网络元数据重抓提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '网络元数据重抓提交失败'))
   }
 }
 
@@ -607,8 +608,8 @@ async function checkMissingPdfHealth() {
     const res = await checkPdfHealth({ onlyMissing: true })
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
-  } catch {
-    showError('PDF 健康检查提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, 'PDF 健康检查提交失败'))
   }
 }
 
@@ -619,8 +620,8 @@ async function recalcMissingHashes() {
     const res = await recalculateHashes({ onlyMissing: true })
     if (res.started === false) showInfo(res.detail)
     else showToast(res.detail, 'success')
-  } catch {
-    showError('哈希补齐提交失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '哈希补齐提交失败'))
   }
 }
 

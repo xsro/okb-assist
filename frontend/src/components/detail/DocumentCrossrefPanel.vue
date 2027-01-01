@@ -64,6 +64,7 @@ import CollapsiblePanel from '@/components/CollapsiblePanel.vue'
 import { getCrossrefRecord } from '@/api/documents'
 import { fetchNetworkMeta } from '@/api/pipeline'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import { useTokenStore } from '@/stores/token'
 import type { CrossrefRecordResponse } from '@/types/document'
 
@@ -186,8 +187,7 @@ async function reload() {
   try {
     data.value = await getCrossrefRecord(props.docId)
   } catch (e) {
-    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    error.value = detail || '网络元数据记录加载失败'
+    error.value = apiErrorMessage(e, '网络元数据记录加载失败')
   } finally {
     loading.value = false
   }
@@ -211,8 +211,7 @@ async function fetchFromNetwork() {
     }
     showInfo('尚未获取到记录，可稍后点「刷新」查看')
   } catch (e) {
-    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
-    showError(detail || '网络元数据获取失败')
+    showError(apiErrorMessage(e, '网络元数据获取失败'))
   } finally {
     fetching.value = false
   }

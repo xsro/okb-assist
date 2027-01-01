@@ -173,6 +173,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { grepSearch, semanticSearch } from '@/api/documents'
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
+import { apiErrorMessage } from '@/utils/apiError'
 import McpConfigPanel from '@/components/McpConfigPanel.vue'
 import DoiQueryPanel from '@/components/DoiQueryPanel.vue'
 import FormulaEditorView from '@/views/FormulaEditorView.vue'
@@ -272,8 +273,8 @@ async function doGrepSearch() {
     grepResults.value = res.results
     grepLastId.value = res.last_id ?? null
     grepHasMore.value = res.last_id !== null && res.last_id !== undefined
-  } catch {
-    showError('搜索失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '搜索失败'))
   } finally {
     grepSearching.value = false
   }
@@ -299,8 +300,8 @@ async function loadMore() {
     }
     grepLastId.value = res.last_id ?? null
     grepHasMore.value = res.last_id !== null && res.last_id !== undefined
-  } catch {
-    showError('加载更多失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '加载更多失败'))
   } finally {
     grepSearching.value = false
   }
@@ -311,8 +312,8 @@ async function doSemanticSearch() {
   try {
     const res = await semanticSearch(semanticQuery.value.trim())
     semanticResults.value = res.results
-  } catch {
-    showError('搜索失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '搜索失败'))
   }
 }
 </script>

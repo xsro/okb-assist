@@ -396,6 +396,7 @@ import {
 import { useToast } from '@/composables/useToast'
 import { useRequireToken } from '@/composables/useRequireToken'
 import { useTokenStore } from '@/stores/token'
+import { apiErrorMessage } from '@/utils/apiError'
 import CollapsiblePanel from '@/components/CollapsiblePanel.vue'
 import { checkDocumentPdfHealth } from '@/api/admin'
 import { langLabel, normalizeLangKey } from '@/utils/lang'
@@ -579,24 +580,7 @@ async function load() {
 }
 
 function getErrorMessage(err: unknown): string {
-  if (err && typeof err === 'object') {
-    const axiosErr = err as { response?: { data?: { detail?: string } }; message?: string }
-    // Axios 错误：优先取后端返回的 detail 字段
-    if (axiosErr.response?.data?.detail) {
-      return axiosErr.response.data.detail
-    }
-    // 网络错误（如连接被拒绝、超时）
-    if (axiosErr.message) {
-      if (axiosErr.message.includes('Network Error') || axiosErr.message.includes('connect')) {
-        return '无法连接到服务器，请检查后端是否运行'
-      }
-      if (axiosErr.message.includes('timeout')) {
-        return '请求超时，请稍后重试'
-      }
-      return axiosErr.message
-    }
-  }
-  return '操作失败'
+  return apiErrorMessage(err, '操作失败')
 }
 
 async function runStage(stage: string) {

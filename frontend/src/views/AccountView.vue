@@ -165,6 +165,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { issueMyToken, listMyTokens, revokeMyToken } from '@/api/auth'
 import { useTokenStore } from '@/stores/token'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import type { ApiTokenMeta, TokenScope } from '@/types/auth'
 
 const store = useTokenStore()
@@ -232,8 +233,7 @@ async function createToken() {
     toast.showSuccess('令牌已创建，请立即保存')
     await loadTokens()
   } catch (e) {
-    const err = e as { response?: { data?: { detail?: string } } }
-    toast.showError(err.response?.data?.detail || '创建失败')
+    toast.showError(apiErrorMessage(e, '创建失败'))
   } finally {
     tokenBusy.value = false
   }
@@ -265,8 +265,8 @@ async function revokeToken(id: string) {
     await revokeMyToken(id)
     toast.showSuccess('令牌已撤销')
     await loadTokens()
-  } catch {
-    toast.showError('撤销失败')
+  } catch (e) {
+    toast.showError(apiErrorMessage(e, '撤销失败'))
   }
 }
 
@@ -286,8 +286,7 @@ async function submitPassword() {
     store.clearToken()
     router.replace({ path: '/assist/login', query: { redirect: '/assist' } })
   } catch (e) {
-    const err = e as { response?: { data?: { detail?: string } } }
-    toast.showError(err.response?.data?.detail || '修改失败')
+    toast.showError(apiErrorMessage(e, '修改失败'))
   } finally {
     pwdBusy.value = false
   }

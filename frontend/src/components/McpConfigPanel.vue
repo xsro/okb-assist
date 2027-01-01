@@ -187,6 +187,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
 import { useToast } from '@/composables/useToast'
+import { apiErrorMessage } from '@/utils/apiError'
 import { useTokenStore } from '@/stores/token'
 import { issueMyToken, listMyTokens, revokeMyToken } from '@/api/auth'
 import type { ApiTokenMeta } from '@/types/auth'
@@ -421,8 +422,7 @@ async function createToken() {
     selectedTokenId.value = created?.id || ''
     persistSelection()
   } catch (e) {
-    const err = e as { response?: { data?: { detail?: string } } }
-    showError(err.response?.data?.detail || '创建失败')
+    showError(apiErrorMessage(e, '创建失败'))
   } finally {
     creating.value = false
   }
@@ -442,8 +442,8 @@ async function revokeToken(t: ApiTokenMeta) {
       selectedTokenId.value = plainTokens.value[0]?.id || ''
     }
     persistSelection()
-  } catch {
-    showError('撤销失败')
+  } catch (e) {
+    showError(apiErrorMessage(e, '撤销失败'))
   }
 }
 
@@ -517,7 +517,7 @@ async function testConnection() {
     }
     showSuccess(`连接成功：${serverName} 已接受该令牌`)
   } catch (e) {
-    showError(`连接失败：${e instanceof Error ? e.message : String(e)}`)
+    showError(`连接失败：${apiErrorMessage(e, '未知错误')}`)
   } finally {
     testing.value = false
   }

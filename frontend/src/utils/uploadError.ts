@@ -6,6 +6,8 @@
  * `Request failed with status code 500` 这种对用户毫无意义的文案。
  */
 
+import { apiErrorMessage } from '@/utils/apiError'
+
 export type UploadFailureKind =
   | 'duplicate' // 内容重复（同 hash）
   | 'duplicate-doi' // DOI 相同，且已有条目里已经有 PDF（需要用户确认是否覆盖）
@@ -61,7 +63,10 @@ export function describeUploadError(err: unknown): UploadFailure {
   const e = (err ?? {}) as AxiosLikeError
   const status = e.response?.status
   const data = (e.response?.data ?? {}) as Record<string, unknown>
-  const detail = pickDetail(e.response?.data) || (typeof e.message === 'string' ? e.message : '')
+  const detail = apiErrorMessage(
+    err,
+    pickDetail(e.response?.data) || (typeof e.message === 'string' ? e.message : '')
+  )
 
   // 1) 重复：本地查重伪造的 409（hash）、服务端 hash 冲突、服务端 DOI 冲突
   if (data.error === 'duplicate' || (status === 409 && /已存在|重复|duplicate/i.test(detail))) {
