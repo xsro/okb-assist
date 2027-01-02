@@ -277,6 +277,12 @@
         </div>
       </div>
 
+      <div class="form-group">
+        <label>URL</label>
+        <textarea v-model="form.url" rows="2" placeholder="每行一个 URL，可填多个"></textarea>
+        <p class="form-hint">每行一个 URL；BibTeX / IEEE CSV 导入与 Crossref 补全的 URL 会合并去重后存到这里。</p>
+      </div>
+
       <h4 class="form-subtitle">
         主要语言（基础字段）
         <span v-if="baseLang()" class="subtitle-tag">{{ langLabel(baseLang()) }}（{{ baseLang() }}）</span>
@@ -671,7 +677,7 @@ async function saveMetadata() {
 }
 
 /**
- * 只提交 16 个元数据字段（白名单）。
+ * 只提交元数据字段（白名单）。
  *
  * 不再把整份 `DocumentOut`（含 id / 文件事实 / 健康状态等）发回后端：
  * 那些是非元数据列，混在里面只会让人误以为能改。
@@ -710,6 +716,7 @@ function buildMetadataPayload(): Partial<Document> {
     doc_type: text(f.doc_type),
     // 兜底：万一不是走输入框（脚本赋值 / 自动填充），保存前再转一次全角
     doi: toHalfWidth(text(f.doi)),
+    url: text(f.url),
     source: text(f.source),
     category: text(f.category),
     language: text(f.language)

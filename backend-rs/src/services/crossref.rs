@@ -179,10 +179,30 @@ pub(crate) fn parse_crossref_item(message: &Value) -> Option<Value> {
     let doc_type = doc_type_map(message["type"].as_str().unwrap_or(""));
     let language = message["language"].as_str().map(String::from);
 
+    // URL：Crossref 的 `URL`（通常是 doi.org）、`resource.primary.URL`（出版商页面）
+    // 以及 `link[].URL`（全文/TDM 链接）都收集，去重后每行一个存入 `documents.url`
+    let mut urls: Vec<String> = Vec::new();
+    let mut push_url = |raw: Option<&str>| {
+        if let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            if !urls.iter().any(|u| u == value) {
+                urls.push(value.to_string());
+            }
+        }
+    };
+    push_url(message.get("URL").and_then(|v| v.as_str()));
+    push_url(message.pointer("/resource/primary/URL").and_then(|v| v.as_str()));
+    if let Some(links) = message.get("link").and_then(|v| v.as_array()) {
+        for link in links {
+            push_url(link.get("URL").and_then(|v| v.as_str()));
+        }
+    }
+    let url = crate::services::urls::to_db(&urls);
+
     Some(serde_json::json!({
         "title": title,
         "authors": authors,
         "doi": doi,
+        "url": url,
         "year": year,
         "source": source,
         "journal": journal,
@@ -196,4 +216,26 @@ pub(crate) fn parse_crossref_item(message: &Value) -> Option<Value> {
         "keywords_en": keywords,
         "abstract_en": if !abstract_text.is_empty() { Some(abstract_text) } else { None },
     }))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_collects_deduped_urls() {
+        let message = serde_json::json!({
+            "title": ["T"],
+            "URL": "https://doi.org/10.1/x",
+            "resource": { "primary": { "URL": "https://example.com/article" } },
+            "link": [
+                { "URL": "https://doi.org/10.1/x" },
+                { "URL": "https://example.com/fulltext.pdf" }
+            ]
+        });
+        let parsed = parse_crossref_item(&message).expect("parsed");
+        assert_eq!(
+            parsed["url"].as_str(),
+            Some("https://doi.org/10.1/x\nhttps://example.com/article\nhttps://example.com/fulltext.pdf")
+        );
+    }
 }

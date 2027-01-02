@@ -69,6 +69,7 @@ pub fn parse_ieee_csv(input: &str) -> IeeeCsvParseResult {
     let ieee_terms_idx = header_index(headers, &["IEEE Terms"]);
     let publisher_idx = header_index(headers, &["Publisher"]);
     let identifier_idx = header_index(headers, &["Document Identifier", "Document Type"]);
+    let pdf_link_idx = header_index(headers, &["PDF Link", "PDF URL", "URL"]);
 
     if title_idx.is_none() && doi_idx.is_none() {
         warnings.push("CSV 缺少 Document Title / DOI 列，无法导入".to_string());
@@ -99,6 +100,7 @@ pub fn parse_ieee_csv(input: &str) -> IeeeCsvParseResult {
         };
         let identifier = cell(identifier_idx);
         let doc_type = doc_type_from_identifier(&identifier, &journal);
+        let url = cell(pdf_link_idx);
 
         let authors = split_list(&cell(authors_idx), ';');
         let keywords = merge_keywords(&cell(author_kw_idx), &cell(ieee_terms_idx));
@@ -113,6 +115,7 @@ pub fn parse_ieee_csv(input: &str) -> IeeeCsvParseResult {
                 authors,
                 year,
                 doi,
+                url,
                 journal,
                 publisher,
                 keywords,
@@ -447,6 +450,14 @@ mod tests {
         assert_eq!(parsed.entries.len(), 2);
         assert!(parsed.entries[0].record.is_none());
         assert!(parsed.entries[1].record.is_some());
+    }
+
+    #[test]
+    fn parses_pdf_link_into_url() {
+        let csv = "\"Document Title\",\"DOI\",\"PDF Link\"\n\"T\",\"10.1/x\",\"https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=1\"\n";
+        let parsed = parse_ieee_csv(csv);
+        let rec = parsed.entries[0].record.as_ref().expect("record");
+        assert_eq!(rec.url, "https://ieeexplore.ieee.org/stamp/stamp.jsp?arnumber=1");
     }
 
     #[test]

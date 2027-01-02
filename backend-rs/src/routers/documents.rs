@@ -26,6 +26,7 @@ use crate::services::pdf_meta::{
 use crate::services::image_cache;
 use crate::services::bibtex;
 use crate::services::ieee_csv;
+use crate::services::urls;
 use crate::services::dup_scan;
 use crate::services::file_state;
 use crate::services::citation::{self, CitationRecord};
@@ -426,6 +427,9 @@ pub struct DocumentOut {
     pub year: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doi: Option<String>,
+    /// 多个 URL（每行一个）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -494,7 +498,7 @@ pub struct RuntimeTaskOut {
     pub progress: f64,
 }
 
-const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(year, '') AS INTEGER) AS year, doi, source, journal, \
+const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(year, '') AS INTEGER) AS year, doi, url, source, journal, \
     keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
     qdrant_collection, vector_db_id, created_at, updated_at, \
     pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
@@ -565,6 +569,7 @@ async fn doc_to_out(doc: &Document, settings: &Settings, db: &Database) -> Docum
         authors: doc.authors.clone(),
         year: doc.year,
         doi: doc.doi.clone(),
+        url: doc.url.clone(),
         source: doc.source.clone(),
         journal: doc.journal.clone(),
         keywords: doc.keywords.clone(),
@@ -1041,6 +1046,9 @@ pub struct UpdateDocumentBody {
     pub year: Option<Option<i64>>,
     #[serde(default)]
     pub doi: Option<String>,
+    /// 多个 URL：键缺省 = 不修改；空串 = 清空；多行文本每行一个 URL（自动去重）
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -1154,6 +1162,9 @@ async fn update_document(
     merge_text!(keywords);
     merge_text!(abstract_text);
     merge_text!(category);
+    if let Some(raw) = body.url {
+        doc.url = urls::normalize_db(&raw);
+    }
     if let Some(raw) = body.language {
         doc.language = match blank_to_none(raw) {
             None => None,
@@ -1227,7 +1238,7 @@ async fn update_document(
     doc.i18n = i18n::to_db(&translations);
 
     let result = sqlx::query(
-        "UPDATE documents SET title = ?, authors = ?, year = ?, doi = ?, source = ?, \
+        "UPDATE documents SET title = ?, authors = ?, year = ?, doi = ?, url = ?, source = ?, \
          journal = ?, keywords = ?, abstract = ?, category = ?, doc_type = ?, language = ?, \
          i18n = ?, updated_at = datetime('now') WHERE id = ?",
     )
@@ -1235,6 +1246,7 @@ async fn update_document(
     .bind(&doc.authors)
     .bind(doc.year)
     .bind(&doc.doi)
+    .bind(&doc.url)
     .bind(&doc.source)
     .bind(&doc.journal)
     .bind(&doc.keywords)
@@ -1315,6 +1327,8 @@ fn merge_metadata_into(target: &mut Document, source: &Document) {
         target.year = source.year;
     }
     fill(&mut target.doi, &source.doi);
+    let source_urls = urls::parse_list(source.url.as_deref().unwrap_or(""));
+    target.url = urls::merge_into(target.url.as_deref(), &source_urls);
     fill(&mut target.source, &source.source);
     fill(&mut target.journal, &source.journal);
     fill(&mut target.keywords, &source.keywords);
@@ -1375,7 +1389,7 @@ async fn merge_documents(
 
     // 写回合并后的目标元数据
     let update = sqlx::query(
-        "UPDATE documents SET title = ?, authors = ?, year = ?, doi = ?, source = ?, \
+        "UPDATE documents SET title = ?, authors = ?, year = ?, doi = ?, url = ?, source = ?, \
          journal = ?, keywords = ?, abstract = ?, category = ?, doc_type = ?, language = ?, \
          i18n = ?, updated_at = datetime('now') WHERE id = ?",
     )
@@ -1383,6 +1397,7 @@ async fn merge_documents(
     .bind(&target.authors)
     .bind(target.year)
     .bind(&target.doi)
+    .bind(&target.url)
     .bind(&target.source)
     .bind(&target.journal)
     .bind(&target.keywords)
@@ -1470,9 +1485,9 @@ fn fill_meta_fields(doc: &mut Document, meta: &Value) {
 async fn insert_document(db: &Database, doc: &Document) -> Result<i64, String> {
     let now = now_datetime();
     let sql = format!(
-        "INSERT INTO documents (id, filename, file_hash, title, authors, year, doi, source, journal, \
+        "INSERT INTO documents (id, filename, file_hash, title, authors, year, doi, url, source, journal, \
          keywords, abstract, category, doc_type, language, i18n, uploaded_by, created_at, updated_at) \
-         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
         NEXT_GAP_ID_SQL
     );
     insert_with_gap_retry(|| {
@@ -1483,6 +1498,7 @@ async fn insert_document(db: &Database, doc: &Document) -> Result<i64, String> {
             .bind(&doc.authors)
             .bind(doc.year)
             .bind(&doc.doi)
+            .bind(&doc.url)
             .bind(&doc.source)
             .bind(&doc.journal)
             .bind(&doc.keywords)
@@ -1860,6 +1876,7 @@ pub(crate) async fn ingest_pdf_upload(
         authors: None,
         year: None,
         doi: doi_field.clone(),
+        url: None,
         source: None,
         journal: None,
         keywords: None,
@@ -2232,6 +2249,7 @@ async fn register_document_by_path(
         authors: None,
         year: None,
         doi: None,
+        url: None,
         source: None,
         journal: None,
         keywords: None,
@@ -2715,10 +2733,11 @@ async fn insert_imported_document(
     };
 
     // 复用最小可用 ID（与上传/登记路径一致）：空号在 INSERT 语句内计算，并发安全
+    let url = urls::normalize_db(&rec.url);
     let sql = format!(
-        "INSERT INTO documents (id, filename, title, authors, year, doi, source, journal, keywords, abstract, \
+        "INSERT INTO documents (id, filename, title, authors, year, doi, url, source, journal, keywords, abstract, \
          doc_type, language, pdf_health, pdf_health_message, fs_synced_at, created_at, updated_at, uploaded_by) \
-         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'missing', ?, ?, ?, ?, ?",
+         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'missing', ?, ?, ?, ?, ?",
         NEXT_GAP_ID_SQL
     );
     insert_with_gap_retry(|| {
@@ -2728,6 +2747,7 @@ async fn insert_imported_document(
             .bind(&authors)
             .bind(rec.year)
             .bind(&doi)
+            .bind(&url)
             .bind(&source)
             .bind(non_empty_str(&rec.journal))
             .bind(&keywords)
@@ -5642,6 +5662,7 @@ mod tests {
             authors: vec!["张三".to_string()],
             year: Some(2020),
             doi: "10.1000/test".to_string(),
+            url: String::new(),
             journal: "测试期刊".to_string(),
             publisher: String::new(),
             keywords: vec![],
@@ -5665,6 +5686,7 @@ mod tests {
             authors: None,
             year: None,
             doi: None,
+            url: None,
             source: None,
             journal: None,
             keywords: None,

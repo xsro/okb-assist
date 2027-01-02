@@ -31,6 +31,8 @@ export interface Document {
   year: number | null
   doc_type: string | null
   doi: string | null
+  /** 多个 URL，每行一个 */
+  url?: string | null
   is_arxiv_doi?: boolean
   abstract: string | null
   keywords: string | null

@@ -35,7 +35,7 @@ use crate::utils::{absolute_path, now_iso};
 ///
 /// `year` 必须 CAST：老库里有写成 `''`（TEXT）的年份，按 `Option<i64>` 解码 TEXT 会报
 /// `mismatched types`，整条查询取不到任何行。
-const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(TRIM(year), '') AS INTEGER) AS year, doi, source, journal, \
+const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(TRIM(year), '') AS INTEGER) AS year, doi, url, source, journal, \
     keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
     qdrant_collection, vector_db_id, created_at, updated_at, \
     pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
@@ -1572,6 +1572,11 @@ async fn apply_network_record(
     label: &str,
 ) {
     let (_, route) = crossref_route(parsed, doc);
+    // URL 与语言无关：网络记录里的 URL 合并进已有列表（保留原 URL、去重追加）
+    let incoming_urls = value_str(parsed, "url")
+        .map(|raw| crate::services::urls::parse_list(&raw))
+        .unwrap_or_default();
+    let merged_url = crate::services::urls::merge_into(doc.url.as_deref(), &incoming_urls);
 
     // 语言不同：文本字段覆盖 i18n，基础列（中文）一律不动。
     // 这里不把推断出的基础语言写回 `language` 列：它可能只是从占位标题猜出来的
@@ -1587,12 +1592,14 @@ async fn apply_network_record(
                 doi = COALESCE(?, doi), \
                 source = COALESCE(?, source), \
                 doc_type = COALESCE(?, doc_type), \
+                url = ?, \
                 i18n = ?, updated_at = ? WHERE id = ?",
         )
         .bind(value_i64(parsed, "year"))
         .bind(value_str(parsed, "doi").and_then(|d| normalize_doi(&d)))
         .bind(value_str(parsed, "source"))
         .bind(value_str(parsed, "doc_type").map(|t| normalize_doc_type(&t)))
+        .bind(&merged_url)
         .bind(&i18n_db)
         .bind(now_iso())
         .bind(doc_id)
@@ -1619,6 +1626,7 @@ async fn apply_network_record(
             keywords = COALESCE(?, keywords), \
             abstract = COALESCE(?, abstract), \
             doc_type = COALESCE(?, doc_type), \
+            url = ?, \
             language = COALESCE(?, language), \
             updated_at = ? WHERE id = ?",
     )
@@ -1631,6 +1639,7 @@ async fn apply_network_record(
     .bind(keywords_text)
     .bind(value_str(parsed, "abstract"))
     .bind(value_str(parsed, "doc_type").map(|t| normalize_doc_type(&t)))
+    .bind(&merged_url)
     .bind(source_lang)
     .bind(now_iso())
     .bind(doc_id)

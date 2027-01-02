@@ -87,6 +87,7 @@ impl Database {
                 authors TEXT,
                 year INTEGER,
                 doi TEXT,
+                url TEXT,
                 source TEXT,
                 journal TEXT,
                 keywords TEXT,
@@ -193,6 +194,10 @@ impl Database {
             (
                 "uploaded_by",
                 "ALTER TABLE documents ADD COLUMN uploaded_by TEXT",
+            ),
+            (
+                "url",
+                "ALTER TABLE documents ADD COLUMN url TEXT",
             ),
         ] {
             if !Self::has_column(&self.pool, "documents", column).await? {

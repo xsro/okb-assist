@@ -13,6 +13,7 @@ pub mod datalab;
 pub mod i18n;
 pub mod doc_type;
 pub mod ieee_csv;
+pub mod urls;
 pub mod drive;
 pub mod dup_scan;
 pub mod fetch;

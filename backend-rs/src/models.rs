@@ -93,6 +93,8 @@ pub struct Document {
     pub authors: Option<String>,
     pub year: Option<i64>,
     pub doi: Option<String>,
+    /// 多个 URL，每行一个（见 `services::urls`）
+    pub url: Option<String>,
     pub source: Option<String>,
     pub journal: Option<String>,
     pub keywords: Option<String>,

@@ -46,6 +46,15 @@
             </a>
           </td>
         </tr>
+        <tr v-if="urlList.length">
+          <th>URL</th>
+          <td>
+            <div v-for="u in urlList" :key="u" class="url-line">
+              <a v-if="/^https?:\/\//i.test(u)" :href="u" target="_blank" rel="noopener noreferrer" class="url-link">{{ u }}</a>
+              <span v-else>{{ u }}</span>
+            </div>
+          </td>
+        </tr>
         <tr><th>关键词</th><td>{{ meta.keywords || '-' }}</td></tr>
         <tr v-if="meta.source"><th>来源</th><td>{{ meta.source }}</td></tr>
         <tr v-if="meta.category"><th>分类</th><td>{{ meta.category }}</td></tr>
@@ -128,6 +137,15 @@
             <a v-if="doiUrl" :href="doiUrl" target="_blank" rel="noopener noreferrer" class="doi-link" title="在 doi.org 打开">
               打开 ↗
             </a>
+          </span>
+        </div>
+        <div v-if="urlList.length" class="info-row">
+          <span class="info-label">URL</span>
+          <span class="info-value">
+            <div v-for="u in urlList" :key="u" class="url-line">
+              <a v-if="/^https?:\/\//i.test(u)" :href="u" target="_blank" rel="noopener noreferrer" class="url-link">{{ u }}</a>
+              <span v-else>{{ u }}</span>
+            </div>
           </span>
         </div>
         <div class="info-row">
@@ -342,6 +360,7 @@ const meta = computed(() => {
     year: d?.year ?? p?.year ?? null,
     doc_type: d?.doc_type || p?.doc_type || '',
     doi: d?.doi || p?.doi || '',
+    url: d?.url || '',
     keywords: d?.keywords || p?.keywords || '',
     source: d?.source || p?.source || '',
     category: d?.category || p?.category || '',
@@ -353,6 +372,14 @@ const meta = computed(() => {
 
 /** 文档类型显示为「中文标签（原始值）」，历史脏值也能看出来 */
 const docTypeText = computed(() => docTypeLabelWithValue(meta.value.doc_type))
+
+/** 多个 URL 每行一个 */
+const urlList = computed(() =>
+  String(meta.value.url || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+)
 
 /** 登录 / 注册后回到当前详情页 */
 function goLogin() {
@@ -587,6 +614,17 @@ onMounted(() => {
 }
 .doi-link:hover {
   background: var(--border);
+}
+.url-line {
+  line-height: 1.7;
+  word-break: break-all;
+}
+.url-link {
+  color: var(--primary);
+  text-decoration: none;
+}
+.url-link:hover {
+  text-decoration: underline;
 }
 .abstract-text {
   margin-top: 8px;

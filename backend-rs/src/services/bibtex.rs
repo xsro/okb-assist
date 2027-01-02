@@ -72,12 +72,14 @@ impl BibEntry {
             .and_then(|v| parse_year(&decode_latex(v)))
             .or_else(|| self.field("date").and_then(|v| parse_year(&decode_latex(v))));
 
-        let url = self.text_any(&["url", "howpublished"]);
+        let doi_url = self.text_any(&["url", "howpublished"]);
+        // `documents.url` 只收 `url` 字段本体（howpublished 仅用于兜底识别 DOI）
+        let url = self.text("url");
         let doi = {
             let explicit = self.field("doi").map(|v| decode_latex(v)).unwrap_or_default();
             match normalize_doi(&explicit) {
                 Some(d) => d,
-                None => doi_from_url(&url).unwrap_or_default(),
+                None => doi_from_url(&doi_url).unwrap_or_default(),
             }
         };
 
@@ -106,6 +108,7 @@ impl BibEntry {
             authors,
             year,
             doi,
+            url,
             journal,
             publisher,
             keywords,
@@ -124,6 +127,8 @@ pub struct BibRecord {
     pub authors: Vec<String>,
     pub year: Option<i64>,
     pub doi: String,
+    /// BibTeX `url` 字段（多个 URL 用换行分隔，由 `services::urls` 规整）
+    pub url: String,
     pub journal: String,
     /// 出版社（`documents.source` 列复用它，供引用条目使用）
     pub publisher: String,
@@ -1099,5 +1104,6 @@ mod tests {
         let parsed = parse_bibtex("@article{a, title={T}, url={https://doi.org/10.1000/xyz}}");
         let rec = parsed.entries[0].to_record().expect("record");
         assert_eq!(rec.doi, "10.1000/xyz");
+        assert_eq!(rec.url, "https://doi.org/10.1000/xyz");
     }
 }
