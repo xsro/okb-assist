@@ -3,8 +3,11 @@
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
+use sqlx::SqliteConnection;
 use std::path::Path;
 use std::str::FromStr;
+
+mod metadata;
 
 pub struct Database {
     pub pool: SqlitePool,
@@ -77,42 +80,7 @@ impl Database {
     }
 
     pub async fn init(&self) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS documents (
-                id INTEGER PRIMARY KEY,
-                filename TEXT NOT NULL,
-                file_hash TEXT,
-                title TEXT,
-                authors TEXT,
-                year INTEGER,
-                doi TEXT,
-                url TEXT,
-                source TEXT,
-                journal TEXT,
-                keywords TEXT,
-                abstract TEXT,
-                category TEXT,
-                doc_type TEXT,
-                language TEXT,
-                i18n TEXT,
-                mineru_task_id TEXT,
-                fs_synced_at TEXT,
-                qdrant_collection TEXT,
-                vector_db_id TEXT,
-                pdf_size INTEGER,
-                md_size INTEGER,
-                zip_size INTEGER,
-                pdf_health TEXT,
-                pdf_health_message TEXT,
-                uploaded_by TEXT,
-                created_at TEXT DEFAULT (datetime('now')),
-                updated_at TEXT DEFAULT (datetime('now'))
-            )
-            "#,
-        )
-        .execute(&self.pool)
-        .await?;
+        metadata::init(&self.pool).await?;
 
         sqlx::query(
             r#"
@@ -161,7 +129,7 @@ impl Database {
             ("tags", "TEXT NOT NULL DEFAULT '[]'"),
             ("revision", "INTEGER NOT NULL DEFAULT 1"),
         ] {
-            if !Self::has_column(&self.pool, "notes", column).await? {
+            if !Self::has_column(&mut *self.pool.acquire().await?, "notes", column).await? {
                 sqlx::query(&format!("ALTER TABLE notes ADD COLUMN {column} {definition}"))
                     .execute(&self.pool).await?;
             }
@@ -171,9 +139,29 @@ impl Database {
             PRIMARY KEY(user_id, note_id)
         )").execute(&self.pool).await?;
 
-        // ── 轻量迁移 ─────────────────────────────────
-        // `CREATE TABLE IF NOT EXISTS` 不会给已有库补列，后加的列在这里逐个补齐。
-        // 新增列时：同时改上面的建表语句，并在此追加一行。
+        // 生成列也可正常建索引。旧检索式使用 journal，标准书目使用 container_title。
+        for ddl in [
+            "CREATE INDEX IF NOT EXISTS idx_documents_file_hash ON documents(file_hash)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_doi ON documents(doi)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_year ON documents(year)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_doc_type ON documents(doc_type)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_journal ON documents(journal COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_container ON documents(container_title COLLATE NOCASE)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_md_size ON documents(md_size)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_pdf_size ON documents(pdf_size)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_fs_synced_at ON documents(fs_synced_at)",
+            "CREATE INDEX IF NOT EXISTS idx_documents_pdf_health ON documents(pdf_health)",
+            // 笔记列表按 updated_at 倒序，关键词搜索走 LIKE（走不到索引，但量级小）
+            "CREATE INDEX IF NOT EXISTS idx_notes_updated_at ON notes(updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_notes_owner ON notes(owner_id)",
+        ] {
+            sqlx::query(ddl).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    /// 仅在迁移旧库时执行：后面的 SQL 会更新已改为只读生成列的旧字段。
+    async fn prepare_legacy_documents(conn: &mut SqliteConnection) -> anyhow::Result<()> {
         for (column, ddl) in [
             (
                 "pdf_health",
@@ -200,15 +188,15 @@ impl Database {
                 "ALTER TABLE documents ADD COLUMN url TEXT",
             ),
         ] {
-            if !Self::has_column(&self.pool, "documents", column).await? {
-                sqlx::query(ddl).execute(&self.pool).await?;
+            if !Self::has_column(conn, "documents", column).await? {
+                sqlx::query(ddl).execute(&mut *conn).await?;
                 tracing::info!("数据库迁移：documents 表补列 {}", column);
             }
         }
         // 清理已废弃的 uploaded_by_name 列（上传者只保留 uploaded_by 一列）
-        if Self::has_column(&self.pool, "documents", "uploaded_by_name").await? {
+        if Self::has_column(conn, "documents", "uploaded_by_name").await? {
             sqlx::query("ALTER TABLE documents DROP COLUMN uploaded_by_name")
-                .execute(&self.pool)
+                .execute(&mut *conn)
                 .await?;
             tracing::info!("数据库迁移：documents 表删除废弃列 uploaded_by_name");
         }
@@ -217,7 +205,7 @@ impl Database {
         // 基础列存 PDF 主要语言，`i18n` 只存翻译。旧库里的 `*_en` 列在这里搬进
         // `i18n.en`（英文文献的镜像值跳过），随后删除五列。幂等：列已不存在就跳过。
         // 注意必须在 `migrate_list_columns` **之前**执行（后者已不再引用 `*_en` 列）。
-        let migrated_i18n = Self::migrate_i18n(&self.pool).await?;
+        let migrated_i18n = Self::migrate_i18n(conn).await?;
         if migrated_i18n > 0 {
             tracing::info!(
                 "数据库迁移：{} 行的英文元数据迁入 i18n 字段",
@@ -229,20 +217,20 @@ impl Database {
         // 文献状态改为「由文件事实推导」（见 `services::file_state`），
         // 因此 `status` / `status_message` / `progress` 三列整体删除。
         // 老库先备份一份旧值（`DROP COLUMN` 不可逆），便于回滚排查。
-        if Self::has_column(&self.pool, "documents", "status").await? {
+        if Self::has_column(conn, "documents", "status").await? {
             sqlx::query(
                 "CREATE TABLE IF NOT EXISTS documents_status_legacy AS \
                  SELECT id, status, status_message, progress, datetime('now') AS archived_at \
                  FROM documents",
             )
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
             tracing::info!("数据库迁移：documents 旧状态已备份到 documents_status_legacy");
         }
         for column in ["status", "status_message", "progress"] {
-            if Self::has_column(&self.pool, "documents", column).await? {
+            if Self::has_column(conn, "documents", column).await? {
                 sqlx::query(&format!("ALTER TABLE documents DROP COLUMN {}", column))
-                    .execute(&self.pool)
+                    .execute(&mut *conn)
                     .await?;
                 tracing::info!("数据库迁移：documents 表删除列 {}", column);
             }
@@ -259,7 +247,7 @@ impl Database {
              WHERE typeof(year) = 'text' AND trim(year) GLOB '[0-9]*'",
             "UPDATE documents SET year = NULL WHERE typeof(year) = 'text'",
         ] {
-            let fixed = sqlx::query(ddl).execute(&self.pool).await?;
+            let fixed = sqlx::query(ddl).execute(&mut *conn).await?;
             if fixed.rows_affected() > 0 {
                 tracing::info!(
                     "数据库迁移：documents.year 修正 {} 行（{}）",
@@ -269,28 +257,11 @@ impl Database {
             }
         }
 
-        // 常用查找列建索引：`by-hash` / `by-doi` / 上传去重都是这几列上的等值查询，
-        // 文档数量上去后没索引就退化成全表扇描（幂等，可重复执行）。
-        // 文件事实列（size / fs_synced_at / pdf_health）是列表筛选与排序的主力条件，同样建索引。
-        for ddl in [
-            "CREATE INDEX IF NOT EXISTS idx_documents_file_hash ON documents(file_hash)",
-            "CREATE INDEX IF NOT EXISTS idx_documents_doi ON documents(doi)",
-            "CREATE INDEX IF NOT EXISTS idx_documents_md_size ON documents(md_size)",
-            "CREATE INDEX IF NOT EXISTS idx_documents_pdf_size ON documents(pdf_size)",
-            "CREATE INDEX IF NOT EXISTS idx_documents_fs_synced_at ON documents(fs_synced_at)",
-            "CREATE INDEX IF NOT EXISTS idx_documents_pdf_health ON documents(pdf_health)",
-            // 笔记列表按 updated_at 倒序，关键词搜索走 LIKE（走不到索引，但量级小）
-            "CREATE INDEX IF NOT EXISTS idx_notes_updated_at ON notes(updated_at)",
-            "CREATE INDEX IF NOT EXISTS idx_notes_owner ON notes(owner_id)",
-        ] {
-            sqlx::query(ddl).execute(&self.pool).await?;
-        }
-
         // ── 作者/关键词列格式迁移（JSON 数组字符串 → `; ` 分隔纯文本）─────────
         // 历史：抽取路径与 BibTeX 导入写成 `["A","B"]`，手工编辑 / Crossref 写纯文本，
         // 两种格式混存；`citation::from_document` 按分隔符拆时会把 JSON 碎片当人名。
         // 这里一次性统一为纯文本（幂等，解析失败的行原样保留）。
-        let converted = Self::migrate_list_columns(&self.pool).await?;
+        let converted = Self::migrate_list_columns(conn).await?;
         if converted > 0 {
             tracing::info!(
                 "数据库迁移：{} 行的作者/关键词列由 JSON 数组改为 `; ` 分隔文本",
@@ -303,7 +274,7 @@ impl Database {
         // 旧版实现写 `article`、手改过 `book_section`，于是 `type_counts` 被拆成多套词表，
         // 且 `citation.rs` 里标准名 `journalArticle` 匹配不到任何分支（引用类型退成 misc/Z）。
         // 这里把存量行一次性归一到 `services::doc_type::STANDARD`（幂等）。
-        let converted_types = Self::migrate_doc_types(&self.pool).await?;
+        let converted_types = Self::migrate_doc_types(conn).await?;
         if converted_types > 0 {
             tracing::info!(
                 "数据库迁移：{} 行的 doc_type 归一化为 Zotero 标准类型名",
@@ -317,11 +288,11 @@ impl Database {
     /// 把 `documents.doc_type` 里的历史同义词（`article` / `journal` / `conference` /
     /// `book_section` / `inproceedings` / `misc` …）改写为 Zotero 标准名，返回改写行数。
     /// 幂等：已经是标准值的行不动；无法识别的值落为 `document`。
-    async fn migrate_doc_types(pool: &SqlitePool) -> anyhow::Result<usize> {
+    async fn migrate_doc_types(conn: &mut SqliteConnection) -> anyhow::Result<usize> {
         let rows: Vec<(i64, String)> = sqlx::query_as(
             "SELECT id, doc_type FROM documents WHERE doc_type IS NOT NULL AND TRIM(doc_type) != ''",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
         let mut converted = 0usize;
@@ -337,7 +308,7 @@ impl Database {
             sqlx::query("UPDATE documents SET doc_type = ? WHERE id = ?")
                 .bind(&normalized)
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
             converted += 1;
         }
@@ -348,7 +319,7 @@ impl Database {
     /// 纯文本，返回改写行数。幂等：已经是纯文本的行不动。
     ///
     /// `authors_en` / `keywords_en` 已随 i18n 迁移并入 `i18n` 并删除，不再出现在这里。
-    async fn migrate_list_columns(pool: &SqlitePool) -> anyhow::Result<usize> {
+    async fn migrate_list_columns(conn: &mut SqliteConnection) -> anyhow::Result<usize> {
         const COLUMNS: [&str; 2] = ["authors", "keywords"];
         let where_clause = COLUMNS
             .iter()
@@ -361,7 +332,7 @@ impl Database {
             where_clause
         );
         let rows: Vec<(i64, Option<String>, Option<String>)> =
-            sqlx::query_as(&sql).fetch_all(pool).await?;
+            sqlx::query_as(&sql).fetch_all(&mut *conn).await?;
 
         let mut converted = 0usize;
         for (id, authors, keywords) in rows {
@@ -396,7 +367,7 @@ impl Database {
                 .bind(a)
                 .bind(k)
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
             converted += 1;
         }
@@ -411,7 +382,7 @@ impl Database {
     /// - 已有合法 `i18n` 的行只补空，不覆盖。
     ///
     /// 幂等：五列都不存在时立即返回。删除列前把原值备份到 `documents_i18n_legacy`。
-    async fn migrate_i18n(pool: &SqlitePool) -> anyhow::Result<usize> {
+    async fn migrate_i18n(conn: &mut SqliteConnection) -> anyhow::Result<usize> {
         const LEGACY_COLUMNS: [&str; 5] = [
             "title_en",
             "authors_en",
@@ -421,7 +392,7 @@ impl Database {
         ];
         let mut present = Vec::new();
         for column in LEGACY_COLUMNS {
-            if Self::has_column(pool, "documents", column).await? {
+            if Self::has_column(conn, "documents", column).await? {
                 present.push(column);
             }
         }
@@ -430,13 +401,13 @@ impl Database {
         }
 
         // 删列不可逆：先留一份只读备份（与 `documents_status_legacy` 同样的做法）
-        if !Self::has_column(pool, "documents_i18n_legacy", "title_en").await? {
+        if !Self::has_column(conn, "documents_i18n_legacy", "title_en").await? {
             sqlx::query(
                 "CREATE TABLE IF NOT EXISTS documents_i18n_legacy AS \
                  SELECT id, title_en, authors_en, keywords_en, abstract_en, journal_en, \
                         datetime('now') AS archived_at FROM documents",
             )
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
             tracing::info!("数据库迁移：documents 旧双语字段已备份到 documents_i18n_legacy");
         }
@@ -459,7 +430,7 @@ impl Database {
             "SELECT id, language, title, authors, journal, keywords, abstract, title_en, \
              authors_en, keywords_en, abstract_en, journal_en, i18n FROM documents",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
         let mut migrated = 0usize;
@@ -501,7 +472,7 @@ impl Database {
             sqlx::query("UPDATE documents SET i18n = ? WHERE id = ?")
                 .bind(crate::services::i18n::to_db(&map))
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
             migrated += 1;
         }
@@ -509,7 +480,7 @@ impl Database {
         // 备份完成后删除旧列（SQLite ≥ 3.35，代码库已在用 DROP COLUMN）
         for column in present {
             sqlx::query(&format!("ALTER TABLE documents DROP COLUMN {}", column))
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?;
             tracing::info!("数据库迁移：documents 表删除列 {}", column);
         }
@@ -518,12 +489,13 @@ impl Database {
     }
 
     /// 判断某张表是否已有某列（用于轻量迁移）
-    async fn has_column(pool: &SqlitePool, table: &str, column: &str) -> anyhow::Result<bool> {
-        let rows: Vec<(String,)> =
-            sqlx::query_as(&format!("SELECT name FROM pragma_table_info('{}')", table))
-                .fetch_all(pool)
-                .await?;
-        Ok(rows.iter().any(|(name,)| name == column))
+    async fn has_column(conn: &mut SqliteConnection, table: &str, column: &str) -> anyhow::Result<bool> {
+        // table_info 不包含生成列，统一使用 table_xinfo。
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?) WHERE name = ?)")
+            .bind(table)
+            .bind(column)
+            .fetch_one(conn)
+            .await?)
     }
 }
 /// 迁移用：`*_en` 的值若与对应基础列相同（英文文献的镜像）则视为重复，不写入 `i18n`。
@@ -540,7 +512,7 @@ fn non_duplicate(value: Option<&str>, base: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// 旧库（`*_en` 五列）→ 新库（单列 `i18n` JSON）的迁移回归测试。
+    /// 旧库（`*_en` 五列）→ 标准书目的迁移，同时覆盖自定义索引、父子表与原始备份。
     #[tokio::test]
     async fn migrates_en_columns_into_i18n() {
         let dir = tempfile::tempdir().unwrap();
@@ -591,10 +563,43 @@ mod tests {
         .await
         .unwrap();
 
+        // 跨越分批边界，带空号和动态类型年份；另有一个依赖 DOI 的自定义索引。
+        sqlx::query(
+            r#"WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<130)
+               INSERT INTO documents (id, filename, year, authors, keywords, doi, journal, source, doc_type, pdf_size)
+               SELECT i*10, 'book.pdf', '', '["张三","李四"]', 'A; B', '10.1234/' || i,
+                      'Proceedings', 'bibtex', 'inproceedings', 1234 FROM ids"#,
+        ).execute(db.pool()).await.unwrap();
+        sqlx::query("CREATE INDEX custom_doi ON documents(doi COLLATE NOCASE) WHERE doi IS NOT NULL")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("CREATE TABLE child (doc_id INTEGER REFERENCES documents(id) ON DELETE CASCADE)")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO child VALUES (1300)").execute(db.pool()).await.unwrap();
+
+        db.init().await.unwrap();
         db.init().await.unwrap();
 
+        let doc: crate::models::Document = sqlx::query_as("SELECT * FROM documents WHERE id = 1300")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(doc.meta_revision, 0);
+        assert_eq!(doc.meta["type"], "conferencePaper");
+        assert_eq!(doc.meta["authors"][1]["name"], "李四");
+        assert_eq!(doc.meta["keywords"][1], "B");
+        assert_eq!(doc.meta["container_title"], "Proceedings");
+        assert_eq!(doc.meta["legacy"]["source"], "bibtex");
+        assert_eq!(doc.authors.as_deref(), Some("张三; 李四"));
+        assert_eq!(doc.source.as_deref(), Some("bibtex"));
+        assert_eq!(doc.year, None);
+        assert_eq!(doc.pdf_size, Some(1234));
+        let count = |sql| sqlx::query_scalar::<_, i64>(sql).fetch_one(db.pool());
+        assert_eq!(count("SELECT count(*) FROM documents").await.unwrap(), 133);
+        assert_eq!(count("SELECT count(*) FROM child WHERE doc_id=1300").await.unwrap(), 1);
+        assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check").await.unwrap(), 0);
+        assert_eq!(count("SELECT count(*) FROM pragma_index_list('documents') WHERE name='custom_doi'").await.unwrap(), 1);
+        assert_eq!(count("SELECT count(*) FROM documents_meta_legacy WHERE year='' AND doc_type='inproceedings'").await.unwrap(), 130);
+
         // 旧列已删除、新列存在
-        let cols: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_info('documents')")
+        let cols: Vec<(String,)> = sqlx::query_as("SELECT name FROM pragma_table_xinfo('documents')")
             .fetch_all(db.pool())
             .await
             .unwrap();
@@ -646,6 +651,48 @@ mod tests {
             .fetch_one(db.pool())
             .await
             .unwrap();
-        assert_eq!(legacy, 3);
+        assert_eq!(legacy, 133);
+    }
+
+    #[tokio::test]
+    async fn generated_columns_track_meta_and_are_read_only() {
+        let db = Database::new("sqlite::memory:").await.unwrap();
+        db.init().await.unwrap();
+        sqlx::query("INSERT INTO documents (id, filename) VALUES (1,'a.pdf')")
+            .execute(db.pool()).await.unwrap();
+        let meta = serde_json::json!({
+            "schema_version": 1, "type": "journalArticle", "year": 2025,
+            "doi": "10.1234/abc", "container_title": "J", "institution": "I",
+            "university": "U", "publisher": "P"
+        });
+        sqlx::query("UPDATE documents SET meta=? WHERE id=1")
+            .bind(sqlx::types::Json(meta)).execute(db.pool()).await.unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM documents INDEXED BY idx_documents_doi \
+            WHERE doi='10.1234/abc' AND year=2025 AND doc_type='journalArticle' AND source='P' \
+            AND container_title='J' AND journal=container_title")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(n, 1);
+        for invalid in ["title='forbidden'", "meta=NULL", "meta='[]'", "meta='bad'"] {
+            assert!(sqlx::query(&format!("UPDATE documents SET {invalid}"))
+                .execute(db.pool()).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_legacy_upgrade_rolls_back_schema_and_data() {
+        let db = Database::new("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE documents AS SELECT 1 AS id, '' AS year, 'article' AS doc_type, \
+                     'A' AS authors, NULL AS keywords, 'T' AS title")
+            .execute(db.pool()).await.unwrap();
+        // 这份损坏的旧表缺少 filename，在备份、清洗年份、添加新列之后读取失败。
+        assert!(db.init().await.is_err());
+        let raw: (String, String) = sqlx::query_as("SELECT year, doc_type FROM documents")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(raw, (String::new(), "article".into()));
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pragma_table_xinfo('documents') \
+            WHERE name IN ('meta','meta_revision','pdf_health')")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(count, 0);
+        assert!(sqlx::query("SELECT * FROM documents_meta_legacy").execute(db.pool()).await.is_err());
     }
 }

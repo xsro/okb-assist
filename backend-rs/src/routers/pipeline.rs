@@ -22,23 +22,16 @@ use crate::config::Settings;
 use crate::database::Database;
 use crate::models::{Document, DocStatus, DocumentVectorIndex};
 use crate::paths;
+use crate::routers::documents::DOC_COLUMNS;
 use crate::services::arxiv::{self, ArxivClient};
 use crate::services::crossref::CrossrefClient;
 use crate::services::i18n::{self, list_to_db, parse_str_list};
 use crate::services::image_cache;
+use crate::services::metadata;
 use crate::services::mineru::{plan_chunks, plan_page_ranges, MinerUClient};
 use crate::services::pdf_meta::{extract_pdf_metadata_from_path_async, looks_like_placeholder, normalize_doi};
 use crate::services::vector_db::{chunk_text_by_markdown, get_vector_db};
 use crate::utils::{absolute_path, now_iso};
-
-/// 与 documents.rs 保持一致的文档列清单
-///
-/// `year` 必须 CAST：老库里有写成 `''`（TEXT）的年份，按 `Option<i64>` 解码 TEXT 会报
-/// `mismatched types`，整条查询取不到任何行。
-const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(TRIM(year), '') AS INTEGER) AS year, doi, url, source, journal, \
-    keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
-    qdrant_collection, vector_db_id, created_at, updated_at, \
-    pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
 
 /// 默认 Qdrant user id（无鉴权）
 const QDRANT_USER_ID: i64 = 0;
@@ -230,11 +223,7 @@ pub(crate) fn track_task_end(doc_id: i64) {
 // ── 数据库辅助函数 ──
 
 async fn fetch_doc(db: &Database, doc_id: i64) -> Option<Document> {
-    sqlx::query_as::<_, Document>(&format!("SELECT {} FROM documents WHERE id = ?", DOC_COLUMNS))
-        .bind(doc_id)
-        .fetch_optional(db.pool())
-        .await
-        .unwrap_or(None)
+    super::documents::fetch_doc(db, doc_id).await.ok().flatten()
 }
 
 /// 由「文件事实 + 运行时状态」推导 doc 的可见状态（零 IO）
@@ -776,7 +765,77 @@ fn value_list_text(v: &Value, key: &str) -> Option<String> {
 
 // ── 元数据抽取：解析 / 合并 / 落库 ──
 
-/// 元数据快照，字段与 `documents` 表一一对应。
+/// 抽取器只可修改已知书目字段，不得将任意模型输出直接合并到标准元数据。
+const EXTRA_TEXT: &[&str] = &[
+    "publisher", "volume", "issue", "pages", "article_number", "published",
+    "university", "department", "discipline", "degree", "place", "institution",
+    "publisher_place", "edition", "chapter", "repository", "arxiv_id", "version",
+    "report_number", "patent_number", "application_number", "country", "filing_date",
+    "publication_date",
+];
+const EVENT_FIELDS: &[&str] = &["name", "acronym", "location", "start_date", "end_date"];
+
+/// 仅投影可校对的扩展字段，避免把内部索引或其他来源的未知字段发给模型。
+fn extract_fields(meta: &Value) -> Value {
+    let mut fields = json!({});
+    for &key in EXTRA_TEXT.iter().chain(&["isbn", "issn", "event"]) {
+        if let Some(v) = meta.get(key) {
+            fields[key] = v.clone();
+        }
+    }
+    fields
+}
+
+/// 仅接受字符串或数字，格式异常不等于清空；会议子字段独立补缺。
+pub(super) fn merge_extract_fields(target: &mut Value, raw: &Value, overwrite: bool) -> Vec<String> {
+    fn set(target: &mut Value, key: &str, value: Value, overwrite: bool, changes: &mut Vec<String>) {
+        let old = &target[key];
+        let missing = old.is_null() || old == "" || old.as_array().is_some_and(Vec::is_empty);
+        if old == &value || (!overwrite && !missing) {
+            return;
+        }
+        changes.push(format!("{key}: {old} → {value}"));
+        if value.is_null() {
+            if let Some(obj) = target.as_object_mut() {
+                obj.remove(key);
+            }
+        } else {
+            target[key] = value;
+        }
+    }
+
+    let mut changes = Vec::new();
+    let mut text = |target: &mut Value, raw: &Value, key: &str| {
+        let value = match raw.get(key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => json!(s.trim()),
+            Some(Value::Number(n)) => json!(n.to_string()),
+            Some(Value::Null | Value::String(_)) => Value::Null,
+            _ => return,
+        };
+        set(target, key, value, overwrite, &mut changes);
+    };
+    for &key in EXTRA_TEXT {
+        text(target, raw, key);
+    }
+    if raw["event"].is_object() && (target["event"].is_object() || target["event"].is_null()) {
+        let mut event = target["event"].clone();
+        for &key in EVENT_FIELDS {
+            text(&mut event, &raw["event"], key);
+        }
+        if !event.is_null() {
+            target["event"] = event;
+        }
+    }
+    for key in ["isbn", "issn"] {
+        if let Some(list) = meta_list(raw, key) {
+            let value = if list.is_empty() { Value::Null } else { json!(list) };
+            set(target, key, value, overwrite, &mut changes);
+        }
+    }
+    changes
+}
+
+/// 与旧提示词兼容的扁平元数据快照。
 ///
 /// 抽取前后都用它做快照：它既是送给模型的「已有元数据」，
 /// 也是合并结果与日志对比的依据。
@@ -800,6 +859,7 @@ struct MetaRecord {
     language: String,
     /// `i18n` 里除 `en` 之外的语言（目前不会产生，但手工编辑/未来语言不能被抽取覆盖）
     i18n_other: i18n::I18nMap,
+    extra: Value,
 }
 
 impl MetaRecord {
@@ -828,6 +888,7 @@ impl MetaRecord {
             doc_type: trim_opt(&doc.doc_type),
             language: trim_opt(&doc.language),
             i18n_other: translations,
+            extra: extract_fields(&doc.meta.0),
         }
     }
 
@@ -853,7 +914,7 @@ impl MetaRecord {
 
     /// 转为 JSON（送模型作为「已有元数据」，同时用于日志）
     fn to_json(&self) -> Value {
-        json!({
+        let mut fields = json!({
             "language": self.language,
             "type": self.doc_type,
             "title": self.title,
@@ -870,7 +931,47 @@ impl MetaRecord {
             "keywords": self.keywords,
             "keywords_en": self.keywords_en,
             "category": self.category,
-        })
+        });
+        if let Some(extra) = self.extra.as_object() {
+            fields.as_object_mut().unwrap().extend(extra.clone());
+            if let Some(event) = fields.get_mut("event").and_then(Value::as_object_mut) {
+                event.retain(|key, _| EVENT_FIELDS.contains(&key.as_str()));
+            }
+        }
+        fields
+    }
+
+    /// 仅写回实际变化的投影，不能因修改卷号而拆散含逗号的作者姓名或覆盖 ORCID。
+    fn write_back(&self, old: &Self, doc: &mut Document) {
+        macro_rules! changed_text {
+            ($($field:ident),+) => {$(
+                if self.$field != old.$field {
+                    doc.$field = (!self.$field.is_empty()).then(|| self.$field.clone());
+                }
+            )+};
+        }
+        changed_text!(title, doi, journal, abstract_text, category, doc_type, language);
+        doc.year = self.year;
+        if self.authors != old.authors {
+            doc.authors = Some(list_to_db(&self.authors));
+        }
+        if self.keywords != old.keywords {
+            doc.keywords = Some(list_to_db(&self.keywords));
+        }
+        if self.i18n_db() != old.i18n_db() {
+            doc.i18n = self.i18n_db();
+        }
+        if let (Some(meta), Some(extra)) = (doc.meta.0.as_object_mut(), self.extra.as_object()) {
+            if let Some(prev) = old.extra.as_object() {
+                for key in prev.keys().filter(|k| !extra.contains_key(*k)) {
+                    meta.remove(key);
+                }
+            }
+            meta.extend(extra.clone());
+        }
+        if self.source != old.source {
+            metadata::set_source(&mut doc.meta.0, &self.source);
+        }
     }
 
     /// 合并模型输出，返回发生变化的字段描述（`字段: 旧值 → 新值`）。
@@ -965,8 +1066,15 @@ impl MetaRecord {
                 self.doi = norm;
             }
         }
-        text_field!(source, "source");
-        text_field!(journal, "journal");
+        // 旧模板仍可使用 source/journal；标准明确字段优先，不能把学位单位当出版社。
+        if !["publisher", "university", "institution"].iter().any(|key| new.get(*key).is_some()) {
+            text_field!(source, "source");
+        }
+        if new.get("container_title").is_some() {
+            text_field!(journal, "container_title");
+        } else {
+            text_field!(journal, "journal");
+        }
         text_field!(journal_en, "journal_en", en_moot);
         list_field!(keywords, "keywords");
         list_field!(keywords_en, "keywords_en", en_moot);
@@ -1014,6 +1122,7 @@ impl MetaRecord {
             self.doc_type = next;
         }
 
+        changes.extend(merge_extract_fields(&mut self.extra, new, overwrite));
         changes
     }
 
@@ -1086,7 +1195,7 @@ fn meta_list(v: &Value, key: &str) -> Option<Vec<String>> {
     let raw = v.get(key)?;
     match raw {
         Value::Null => Some(Vec::new()),
-        Value::Array(items) => Some(
+        Value::Array(items) if items.iter().all(|x| x.is_string() || x.is_number()) => Some(
             items
                 .iter()
                 .filter_map(|x| match x {
@@ -1127,7 +1236,7 @@ fn metadata_is_blank(v: &Value) -> bool {
     }
     let texts = [
         "title", "title_en", "abstract", "abstract_en", "doi", "source", "journal",
-        "journal_en", "category", "type", "language",
+        "journal_en", "category", "type", "language", "container_title",
     ];
     let has_text = texts
         .iter()
@@ -1136,7 +1245,7 @@ fn metadata_is_blank(v: &Value) -> bool {
         .iter()
         .any(|k| meta_list(v, k).map(|l| !l.is_empty()).unwrap_or(false));
     // 没有任何可用值 → 视为空
-    !(has_text || has_list)
+    !has_text && !has_list && merge_extract_fields(&mut json!({}), v, true).is_empty()
 }
 
 /// 信息补全（元数据抽取）主流程。
@@ -1255,32 +1364,12 @@ async fn do_extract_impl(
         return;
     }
 
-    let authors = list_to_db(&merged.authors);
-    let keywords = list_to_db(&merged.keywords);
-    let i18n_db = merged.i18n_db();
-
-    let _ = sqlx::query(
-        "UPDATE documents SET \
-            title = ?, authors = ?, year = ?, doi = ?, source = ?, journal = ?, \
-            keywords = ?, abstract = ?, category = ?, doc_type = ?, language = ?, i18n = ?, \
-            updated_at = ? WHERE id = ?",
-    )
-    .bind(&merged.title)
-    .bind(&authors)
-    .bind(merged.year)
-    .bind(&merged.doi)
-    .bind(&merged.source)
-    .bind(&merged.journal)
-    .bind(&keywords)
-    .bind(&merged.abstract_text)
-    .bind(&merged.category)
-    .bind(&merged.doc_type)
-    .bind(&merged.language)
-    .bind(&i18n_db)
-    .bind(now_iso())
-    .bind(doc_id)
-    .execute(db.pool())
-    .await;
+    let mut doc = doc;
+    merged.write_back(&old, &mut doc);
+    if let Err(e) = metadata::save(db.pool(), &doc).await {
+        warn!("文档 {} 抽取元数据保存失败: {}", doc_id, e);
+        return;
+    }
 
     info!("文档 {} 元数据字段更新: {}", doc_id, changes.join(" | "));
     info!("文档 {} 更新后的元数据: {}", doc_id, merged.to_json());
@@ -1448,13 +1537,13 @@ fn crossref_route(parsed: &Value, doc: &Document) -> (Option<String>, Option<Str
 /// arXiv 与 Crossref 共用同一个文件（`system.json` 的 `crossref_path` 模板），
 /// 靠文件里的 `source` 字段区分（arXiv 的记录是 `{"source":"arxiv","arxiv_id":…,"message":…}`，
 /// `message` 按 Crossref 形状拼，因此引用条目/详情页的解析逻辑完全不用改）。
-fn save_network_record(settings: &Settings, doc_id: i64, raw: &Value) {
+async fn save_network_record(settings: &Settings, doc_id: i64, raw: &Value) {
     let path = paths::get_crossref_path(settings, doc_id);
     if let Some(parent) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = tokio::fs::create_dir_all(parent).await;
     }
     if let Ok(text) = serde_json::to_string_pretty(raw) {
-        if let Err(e) = std::fs::write(&path, text) {
+        if let Err(e) = tokio::fs::write(&path, text).await {
             warn!("文档 {} 的网络元数据记录写入失败: {}", doc_id, e);
         }
     }
@@ -1519,10 +1608,7 @@ async fn fetch_from_source(
     if let Some(arxiv_id) = source.arxiv_id(doc.doi.as_deref(), &doc.filename) {
         match ArxivClient::new(None).lookup_by_id(&arxiv_id).await {
             Some(result) => {
-                save_network_record(&settings, doc_id, &result["raw"]);
-                apply_network_record(&db, &doc, doc_id, &result["parsed"], "arXiv").await;
-                info!("文档 {} 的网络元数据来自 arXiv（{}）", doc_id, arxiv_id);
-                return true;
+                return apply_network_record(&db, &settings, doc, &result, "arXiv").await;
             }
             None if source == NetworkSource::Arxiv => {
                 warn!("文档 {} 从 arXiv 获取 {} 失败", doc_id, arxiv_id);
@@ -1555,9 +1641,7 @@ async fn fetch_from_source(
         warn!("文档 {} 从 Crossref 获取元数据失败", doc_id);
         return false;
     };
-    save_network_record(&settings, doc_id, &result["raw"]);
-    apply_network_record(&db, &doc, doc_id, &result["parsed"], "Crossref").await;
-    true
+    apply_network_record(&db, &settings, doc, &result, "Crossref").await
 }
 
 /// 把网络元数据的 `parsed` 覆盖式写入数据库（非空值覆盖已有字段）。
@@ -1566,17 +1650,50 @@ async fn fetch_from_source(
 /// 文本字段整体写 `i18n[lang]`，不动中文基础列（路由逻辑见 `crossref_route`）。
 async fn apply_network_record(
     db: &Database,
-    doc: &Document,
-    doc_id: i64,
-    parsed: &Value,
+    settings: &Settings,
+    mut doc: Document,
+    result: &Value,
     label: &str,
-) {
+) -> bool {
+    merge_network_record(&mut doc, &result["parsed"], &result["raw"]);
+    if let Err(e) = metadata::save(db.pool(), &doc).await {
+        warn!("文档 {} 的 {} 元数据保存失败: {}", doc.id, label, e);
+        return false;
+    }
+    // 并发冲突时也不能用过期请求覆盖原始记录。
+    save_network_record(settings, doc.id, &result["raw"]).await;
+    info!("文档 {} 的网络元数据来自 {}", doc.id, label);
+    true
+}
+
+fn merge_network_record(doc: &mut Document, parsed: &Value, raw: &Value) {
     let (_, route) = crossref_route(parsed, doc);
     // URL 与语言无关：网络记录里的 URL 合并进已有列表（保留原 URL、去重追加）
     let incoming_urls = value_str(parsed, "url")
         .map(|raw| crate::services::urls::parse_list(&raw))
         .unwrap_or_default();
-    let merged_url = crate::services::urls::merge_into(doc.url.as_deref(), &incoming_urls);
+    doc.url = crate::services::urls::merge_into(doc.url.as_deref(), &incoming_urls);
+    doc.year = value_i64(parsed, "year").or(doc.year);
+    if let Some(doi) = value_str(parsed, "doi").and_then(|d| normalize_doi(&d)) {
+        doc.doi = Some(doi);
+    }
+    if let Some(kind) = value_str(parsed, "doc_type") {
+        doc.doc_type = Some(normalize_doc_type(&kind));
+    }
+
+    let extra = crate::services::crossref::metadata_extra(&raw["message"]);
+    if let Some(fields) = extra.as_object() {
+        for (key, value) in fields {
+            if route.is_some() && matches!(key.as_str(), "authors" | "container_title") {
+                continue;
+            }
+            if let (Some(current), Some(incoming)) = (doc.meta.0[key].as_object_mut(), value.as_object()) {
+                current.extend(incoming.clone());
+            } else {
+                doc.meta.0[key] = value.clone();
+            }
+        }
+    }
 
     // 语言不同：文本字段覆盖 i18n，基础列（中文）一律不动。
     // 这里不把推断出的基础语言写回 `language` 列：它可能只是从占位标题猜出来的
@@ -1585,66 +1702,18 @@ async fn apply_network_record(
         let mut map = i18n::parse(doc.i18n.as_deref());
         let incoming = i18n::single_lang_map(&lang, i18n::fields_from_flat(parsed));
         i18n::merge_prefer(&mut map, &incoming);
-        let i18n_db = i18n::to_db(&map);
-        let _ = sqlx::query(
-            "UPDATE documents SET \
-                year = COALESCE(?, year), \
-                doi = COALESCE(?, doi), \
-                source = COALESCE(?, source), \
-                doc_type = COALESCE(?, doc_type), \
-                url = ?, \
-                i18n = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(value_i64(parsed, "year"))
-        .bind(value_str(parsed, "doi").and_then(|d| normalize_doi(&d)))
-        .bind(value_str(parsed, "source"))
-        .bind(value_str(parsed, "doc_type").map(|t| normalize_doc_type(&t)))
-        .bind(&merged_url)
-        .bind(&i18n_db)
-        .bind(now_iso())
-        .bind(doc_id)
-        .execute(db.pool())
-        .await;
-        info!("文档 {} 的 {} 英文元数据覆盖写入 i18n.{}", doc_id, label, lang);
+        doc.i18n = i18n::to_db(&map);
         return;
     }
 
-    let authors_text = value_list_text(parsed, "authors");
-    let keywords_text = value_list_text(parsed, "keywords");
-    let doi_norm = value_str(parsed, "doi").and_then(|d| normalize_doi(&d));
-    let source_lang = i18n::source_language(parsed);
-
-    // 覆盖式更新：网络数据（arXiv / Crossref）非空值覆盖已有字段，空值保留原字段
-    let _ = sqlx::query(
-        "UPDATE documents SET \
-            title = COALESCE(?, title), \
-            authors = COALESCE(?, authors), \
-            year = COALESCE(?, year), \
-            doi = COALESCE(?, doi), \
-            source = COALESCE(?, source), \
-            journal = COALESCE(?, journal), \
-            keywords = COALESCE(?, keywords), \
-            abstract = COALESCE(?, abstract), \
-            doc_type = COALESCE(?, doc_type), \
-            url = ?, \
-            language = COALESCE(?, language), \
-            updated_at = ? WHERE id = ?",
-    )
-    .bind(value_str(parsed, "title"))
-    .bind(authors_text)
-    .bind(value_i64(parsed, "year"))
-    .bind(doi_norm)
-    .bind(value_str(parsed, "source"))
-    .bind(value_str(parsed, "journal"))
-    .bind(keywords_text)
-    .bind(value_str(parsed, "abstract"))
-    .bind(value_str(parsed, "doc_type").map(|t| normalize_doc_type(&t)))
-    .bind(&merged_url)
-    .bind(source_lang)
-    .bind(now_iso())
-    .bind(doc_id)
-    .execute(db.pool())
-    .await;
+    doc.title = value_str(parsed, "title").or(doc.title.take());
+    if extra.get("authors").is_none() {
+        doc.authors = value_list_text(parsed, "authors").or(doc.authors.take());
+    }
+    doc.journal = value_str(parsed, "journal").or(doc.journal.take());
+    doc.keywords = value_list_text(parsed, "keywords").or(doc.keywords.take());
+    doc.abstract_text = value_str(parsed, "abstract").or(doc.abstract_text.take());
+    doc.language = i18n::source_language(parsed).or(doc.language.take());
 }
 
 /// 上传之后的元数据回填：先走网络（arXiv / Crossref），都查不到才退化为 PDF 启发式抽取。
@@ -1714,23 +1783,10 @@ async fn run_extract_pdf_meta(db: Arc<Database>, settings: Arc<Settings>, doc_id
     // 基础列只补空；`*_en` 按基础语言路由进 `i18n`（统一在 services::i18n）
     i18n::fill_doc_missing(&mut doc, &meta);
 
-    let _ = sqlx::query(
-        "UPDATE documents SET \
-            title = ?, authors = ?, year = ?, doi = ?, journal = ?, keywords = ?, \
-            abstract = ?, i18n = ?, updated_at = ? WHERE id = ?",
-    )
-    .bind(&doc.title)
-    .bind(&doc.authors)
-    .bind(doc.year)
-    .bind(&doc.doi)
-    .bind(&doc.journal)
-    .bind(&doc.keywords)
-    .bind(&doc.abstract_text)
-    .bind(&doc.i18n)
-    .bind(now_iso())
-    .bind(doc_id)
-    .execute(db.pool())
-    .await;
+    merge_extract_fields(&mut doc.meta.0, &meta, false);
+    if let Err(e) = metadata::save(db.pool(), &doc).await {
+        warn!("文档 {} PDF 元数据保存失败: {}", doc_id, e);
+    }
 }
 
 // ── 并发/追踪包装 ──
@@ -2823,6 +2879,32 @@ mod meta_tests {
     }
 
     #[test]
+    fn extraction_updates_only_known_fields_and_preserves_nested_event() {
+        let mut rec = record();
+        rec.extra = json!({"volume":"1", "event":{"name":"CDC", "custom":"keep"}});
+        let extra = json!({
+            "volume": 2, "event":{"location":"Paris", "name":"new"}, "isbn":["978"],
+            "schema_version":42, "_search":{}, "container_title":"Proceedings", "authors":[{}]
+        });
+        rec.apply(&extra, false);
+        assert_eq!(rec.journal, "Proceedings");
+        assert_eq!(rec.extra["volume"], "1");
+        assert_eq!(rec.extra["event"]["name"], "CDC");
+        assert_eq!(rec.extra["event"]["location"], "Paris");
+        rec.apply(&extra, true);
+        assert_eq!(rec.authors, vec!["张三"]);
+        assert_eq!(rec.extra["volume"], "2");
+        assert_eq!(rec.extra["event"]["custom"], "keep");
+        assert!(rec.to_json()["event"].get("custom").is_none());
+        assert_eq!(rec.extra["isbn"], json!(["978"]));
+        assert!(rec.extra.get("_search").is_none());
+        assert!(rec.extra.get("schema_version").is_none());
+        rec.apply(&json!({"volume":null}), true);
+        assert!(rec.extra.get("volume").is_none());
+        assert!(!metadata_is_blank(&json!({"pages":"11-25"})));
+    }
+
+    #[test]
     fn english_docs_keep_existing_en_fields() {
         let mut rec = record();
         rec.title_en = "Title EN".to_string();
@@ -2905,6 +2987,53 @@ mod extract_method_tests {
 #[cfg(test)]
 mod network_source_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn network_and_model_share_revision_and_preserve_structured_fields() {
+        let db = Database {
+            pool: sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+                .connect("sqlite::memory:").await.unwrap(),
+        };
+        db.init().await.unwrap();
+        sqlx::query("INSERT INTO documents(id,filename) VALUES(1,'t.pdf')")
+            .execute(db.pool()).await.unwrap();
+        let mut doc = fetch_doc(&db, 1).await.unwrap();
+        let message = json!({
+            "title":["Title"], "type":"journal-article", "language":"en", "publisher":"IEEE",
+            "author":[{"given":"Jane", "family":"Doe", "ORCID":"0000-0000-0000-000X"}],
+            "volume":"1", "page":"23-25", "container-title":["Journal"]
+        });
+        let parsed = crate::services::crossref::parse_crossref_item(&message).unwrap();
+        let raw = json!({"message":{"items":[message]}});
+        merge_network_record(&mut doc, &parsed, &raw);
+        metadata::save(db.pool(), &doc).await.unwrap();
+        assert!(metadata::save(db.pool(), &doc).await.is_err());
+        let mut doc = fetch_doc(&db, 1).await.unwrap();
+        assert_eq!(doc.authors.as_deref(), Some("Jane Doe"));
+        assert_eq!(doc.source.as_deref(), Some("IEEE"));
+        assert_eq!(doc.meta.0["pages"], "23-25");
+        let old = MetaRecord::from_doc(&doc);
+        let mut updated = old.clone();
+        updated.apply(&json!({"volume":2,"authors":["Jane Doe"]}), true);
+        updated.write_back(&old, &mut doc);
+        metadata::save(db.pool(), &doc).await.unwrap();
+        let mut doc = fetch_doc(&db, 1).await.unwrap();
+        assert_eq!(doc.meta.0["volume"], "2");
+        assert_eq!(doc.meta.0["authors"][0]["family"], "Doe");
+        assert_eq!(doc.meta.0["authors"][0]["orcid"], "0000-0000-0000-000X");
+        // 英文记录不能覆盖中文主标题和作者。
+        doc.title = Some("中文标题".into());
+        doc.language = Some("zh".into());
+        doc.authors = Some("张三".into());
+        metadata::save(db.pool(), &doc).await.unwrap();
+        let mut doc = fetch_doc(&db, 1).await.unwrap();
+        merge_network_record(&mut doc, &parsed, &raw);
+        metadata::save(db.pool(), &doc).await.unwrap();
+        let doc = fetch_doc(&db, 1).await.unwrap();
+        assert_eq!(doc.title.as_deref(), Some("中文标题"));
+        assert_eq!(doc.authors.as_deref(), Some("张三"));
+        assert_eq!(doc.meta.0["i18n"]["en"]["authors"], "Jane Doe");
+    }
 
     #[test]
     fn manual_network_source_is_strict() {

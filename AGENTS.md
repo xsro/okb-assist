@@ -9,6 +9,13 @@
 cargo check
 ```
 
+## 文献元数据 v1（优先于下文旧列说明）
+
+- `documents.meta` 是唯一书目，`meta_revision` 是乐观锁。旧的 13 个字段和 `container_title` 是只读 SQLite 生成列；不要再对它们 INSERT/UPDATE。迁移见 `backend-rs/src/database/metadata.rs`；升级、备份与回滚见 README。旧表快照 `documents_meta_legacy` 仅用于核验。
+- `services/metadata.rs` 负责转换、校验、投影、版本检查和一次性本地缓存补齐。人员对象数组和关键词数组为准，`_search` 为私有派生文本；`journal` 对应 `container_title`，`source` 是兼容显示值，不可直接解释为出版社。双语转换仍走 `services/i18n.rs`，存于 `meta.i18n`。
+- HTTP、MCP 和流水线共用 `routers/documents.rs::DOC_COLUMNS`（列表投影）及 `fetch_doc`（完整记录）；只允许对完整记录调用 `metadata::save` / `replace`。详情 PUT 传 `{meta,meta_revision}` 或旧扁平补丁，不能混传。访客使用独立白名单，不回传完整 meta。默认引用来自本地书目，显式 `source=crossref` 才读原始记录。
+- 类型与展示字段在 `frontend/src/utils/metadata.ts`。新增扩展字段不需要加数据库列；按需补充校验、导入/抽取适配器、引用和检索标签，保留未识别的扩展字段。
+
 ## 项目简介
 
 OKB-Assist 是一个**本地学术文献库管理系统**（论文与专著）。流程：上传/登记 PDF → MinerU 解析为 Markdown → Ollama 抽取元数据 → 向量库（默认 Qdrant）语义建索引 → 通过 Web UI 或 MCP 服务检索。

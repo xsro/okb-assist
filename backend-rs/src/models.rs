@@ -86,6 +86,13 @@ impl std::str::FromStr for IndexStatus {
 /// Document model
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
 pub struct Document {
+    /// 规范书目；其余书目字段为 SQLite 生成的兼容投影。
+    #[sqlx(default)]
+    #[serde(default)]
+    pub meta: sqlx::types::Json<serde_json::Value>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub meta_revision: i64,
     pub id: i64,
     pub filename: String,
     pub file_hash: Option<String>,

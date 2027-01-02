@@ -23,6 +23,43 @@ export interface I18nFields {
   abstract?: string | null
 }
 
+/** 完整姓名和拆分的姓、名均可保存；扩展属性（例如机构标识）原样往返。 */
+export interface Creator {
+  name?: string
+  family?: string
+  given?: string
+  orcid?: string
+  affiliations?: string[]
+  [key: string]: unknown
+}
+
+/** 登录详情的权威书目对象。列表、访客接口仍使用扁平投影。 */
+export interface Metadata {
+  schema_version: number
+  type?: string
+  title?: string
+  authors?: Creator[]
+  year?: number
+  doi?: string
+  url?: string
+  category?: string
+  language?: string
+  abstract?: string
+  keywords?: string[]
+  container_title?: string
+  publisher?: string
+  university?: string
+  institution?: string
+  event?: Record<string, unknown>
+  i18n?: Record<string, I18nFields>
+  [key: string]: unknown
+}
+
+export interface DocumentDetail extends Document {
+  meta: Metadata
+  meta_revision: number
+}
+
 export interface Document {
   id: number
   title: string

@@ -109,6 +109,11 @@ fn resolve_tag(raw: &str) -> Option<FieldSpec> {
         "ak" | "kw" | "keyword" | "keywords" => FieldSpec::Text(C_KEYWORDS),
         "do" | "doi" => FieldSpec::Text(C_DOI),
         "src" | "source" => FieldSpec::Text(C_SOURCE),
+        "pub" | "publisher" => FieldSpec::Text(&["json_extract(meta, '$.publisher')"]),
+        "univ" | "university" => FieldSpec::Text(&["json_extract(meta, '$.university')"]),
+        "conf" | "conference" => FieldSpec::Text(&["json_extract(meta, '$.event.name')", "json_extract(meta, '$.event.acronym')"]),
+        "isbn" => FieldSpec::Text(&["json_extract(meta, '$.isbn')"]),
+        "issn" => FieldSpec::Text(&["json_extract(meta, '$.issn')"]),
         "fn" | "filename" => FieldSpec::Text(C_FILENAME),
         "cat" | "category" => FieldSpec::Text(C_CATEGORY),
         "la" | "lang" | "language" => FieldSpec::Text(C_LANGUAGE),
@@ -1279,7 +1284,7 @@ mod tests {
                 .await
                 .expect("内存库");
             sqlx::query(
-                "CREATE TABLE documents (id INTEGER PRIMARY KEY, title TEXT, authors TEXT,                  journal TEXT, keywords TEXT, abstract TEXT, doi TEXT, source TEXT, filename TEXT,                  category TEXT, language TEXT, doc_type TEXT, year INTEGER, i18n TEXT,                  pdf_size INTEGER, md_size INTEGER, zip_size INTEGER, pdf_health TEXT, fs_synced_at TEXT)",
+                "CREATE TABLE documents (id INTEGER PRIMARY KEY, meta TEXT, title TEXT, authors TEXT,                  journal TEXT, keywords TEXT, abstract TEXT, doi TEXT, source TEXT, filename TEXT,                  category TEXT, language TEXT, doc_type TEXT, year INTEGER, i18n TEXT,                  pdf_size INTEGER, md_size INTEGER, zip_size INTEGER, pdf_health TEXT, fs_synced_at TEXT)",
             )
             .execute(&pool)
             .await
@@ -1312,6 +1317,9 @@ mod tests {
                 }
             };
 
+            sqlx::query(r#"UPDATE documents SET meta='{"event":{"acronym":"CDC"},"publisher":"IEEE"}' WHERE id=1"#)
+                .execute(&pool).await.unwrap();
+            assert_eq!(ids("CONF=CDC AND PUB=IEEE").await, vec![1]);
             assert_eq!(ids("TI=attention").await, vec![1]);
             assert_eq!(ids("title:attention").await, vec![1]); // 旧写法等价
             assert_eq!(ids("TS=deep").await, vec![2]); // 主题含题名/关键词/摘要

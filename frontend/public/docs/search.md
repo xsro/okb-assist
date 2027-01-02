@@ -34,7 +34,11 @@ PDF=present AND HEALTH=ok
 | `TS=` | — | **主题**：标题 + 作者关键词 + 摘要（中英双语列） | `TS=(transformer OR "deep learning")` |
 | `TI=` | `title:` | 标题 | `TI=attention`、`TI="attention is all you need"` |
 | `AU=` | `author:` / `authors:` | 作者 | `AU=Vaswani*` |
-| `SO=` | `journal:` | 期刊 / 会议名（**支持期刊别名**，见下） | `SO="IEEE TRANSACTIONS ON …"`、`SO=TRO` |
+| `CONF=` | `conference:` | 会议全称或简称 | `CONF=CDC` |
+| `UNIV=` | `university:` | 学位授予单位 | `UNIV=清华大学` |
+| `PUB=` | `publisher:` | 出版商 | `PUB=Springer` |
+| `ISBN=` / `ISSN=` | — | 书号 / 刊号 | `ISSN=0018-9286` |
+| `SO=` | `journal:` | 所属出版物（期刊 / 论文集 / 专著）（**支持期刊别名**，见下） | `SO="IEEE TRANSACTIONS ON …"`、`SO=TRO` |
 | `AB=` | `abstract:` | 摘要 | `AB=pre-training` |
 | `AK=` | `keyword:` / `keywords:` | 作者关键词 | `AK=reinforcement` |
 | `DO=` | `doi:` | DOI | `DO=10.1000/xyz123` |

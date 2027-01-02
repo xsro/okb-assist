@@ -225,6 +225,21 @@ pub fn value_from_db(raw: Option<&str>) -> Value {
     to_value(&parse(raw))
 }
 
+/// 仅写入规范 meta 时保留学校等扩展译名；旧接口和访客响应仍只投影五个标准字段。
+pub fn with_extensions(mut standard: Value, original: &Value) -> Value {
+    if let Some(languages) = original.as_object() {
+        for (lang, fields) in languages {
+            let (Some(lang), Some(fields)) = (normalize_lang_key(lang), fields.as_object()) else { continue; };
+            for (key, value) in fields {
+                if !matches!(key.as_str(), "title" | "authors" | "journal" | "keywords" | "abstract" | "abstract_text") {
+                    standard[&lang][key] = value.clone();
+                }
+            }
+        }
+    }
+    standard
+}
+
 // ── 扁平元数据 ↔ i18n ──────────────────────────────────
 
 /// 从扁平元数据的 `*_en` 键提取英文翻译（基础语言为 `en` / 未知时返回空）。

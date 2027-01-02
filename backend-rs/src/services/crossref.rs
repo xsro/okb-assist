@@ -1,6 +1,6 @@
 //! Crossref 元数据获取服务。
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub struct CrossrefClient {
     base_url: String,
@@ -103,6 +103,9 @@ pub fn normalize_doi(raw: &str) -> Option<String> {
 /// 去除 HTML 标记
 pub(crate) fn strip_markup(text: &str) -> String {
     use regex::Regex;
+    if !text.contains(['<', '&']) {
+        return text.trim().to_string();
+    }
     let t = Regex::new(r"<tex-math[^>]*>(.*?)</tex-math>")
         .unwrap().replace_all(text, " $1 ");
     let t = Regex::new(r"<mml:math[^>]*>(.*?)</mml:math>")
@@ -136,6 +139,108 @@ fn crossref_authors(item: &Value) -> Vec<String> {
     out
 }
 
+/// 从 Crossref 日期中保留原始精度，不把仅有年份的出版日期补成 1 月 1 日。
+fn date_text(value: &Value) -> Option<String> {
+    let parts = value.get("date-parts")?.get(0)?.as_array()?;
+    let year = parts.first()?.as_i64().filter(|y| (1000..=2200).contains(y))?;
+    let mut result = year.to_string();
+    for (v, max) in parts.iter().skip(1).zip([12, 31]) {
+        let Some(n) = v.as_i64().filter(|n| (1..=max).contains(n)) else { break };
+        result.push_str(&format!("-{n:02}"));
+    }
+    Some(result)
+}
+
+fn text(v: &Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn creators(value: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for person in value.as_array().into_iter().flatten() {
+        let mut creator = json!({});
+        for key in ["family", "given", "name"] {
+            if let Some(s) = text(&person[key]) {
+                creator[key] = json!(s);
+            }
+        }
+        if creator == json!({}) {
+            continue;
+        }
+        if let Some(id) = text(&person["ORCID"]) {
+            creator["orcid"] = json!(id.trim_start_matches("https://orcid.org/")
+                .trim_start_matches("http://orcid.org/"));
+        }
+        let affiliations: Vec<_> = person["affiliation"].as_array().into_iter().flatten()
+            .filter_map(|a| text(&a["name"])).collect();
+        if !affiliations.is_empty() {
+            creator["affiliations"] = json!(affiliations);
+        }
+        out.push(creator);
+    }
+    out
+}
+
+/// 提取网络记录中的标准扩展字段。题名检索的 message 是结果页，取与 parsed 相同的第一条。
+/// 不返回空值，避免补充信息时清掉已有的本地数据。
+pub fn metadata_extra(message: &Value) -> Value {
+    let m = message.pointer("/items/0").unwrap_or(message);
+    let mut extra = json!({});
+    for (key, field) in [
+        ("publisher", "publisher"), ("publisher_place", "publisher-location"),
+        ("volume", "volume"), ("issue", "issue"), ("pages", "page"),
+        ("article_number", "article-number"), ("edition", "edition-number"),
+        ("arxiv_id", "arxiv_id"),
+    ] {
+        if let Some(s) = text(&m[field]) {
+            extra[key] = json!(s);
+        } else if m[field].is_number() {
+            extra[key] = json!(m[field].to_string());
+        }
+    }
+    if extra.get("arxiv_id").is_some() {
+        extra["repository"] = json!("arXiv");
+        // arXiv Atom 的版本字段是完整的 entry URL，例如 …/abs/2501.12345v3。
+        if let Some((_, version)) = text(&m["arxiv_version"]).and_then(|s| s.rsplit_once('v')) {
+            if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) {
+                extra["version"] = json!(format!("v{version}"));
+            }
+        }
+        let categories: Vec<_> = m["subject"].as_array().into_iter().flatten().filter_map(text).collect();
+        if !categories.is_empty() {
+            extra["categories"] = json!(categories);
+        }
+    }
+    if let Some(issued) = ["issued", "published", "published-print", "published-online"]
+        .iter().find_map(|key| date_text(&m[*key])) {
+        extra["published"] = json!(issued);
+    }
+    for (key, field) in [("authors", "author"), ("editors", "editor")] {
+        let people = creators(&m[field]);
+        if !people.is_empty() {
+            extra[key] = Value::Array(people);
+        }
+    }
+    for (key, field) in [("issn", "ISSN"), ("isbn", "ISBN")] {
+        let values: Vec<_> = m[field].as_array().into_iter().flatten().filter_map(text)
+            .chain(text(&m[field])).collect();
+        if !values.is_empty() {
+            extra[key] = json!(values);
+        }
+    }
+    for field in ["name", "acronym", "location"] {
+        if let Some(s) = text(&m["event"][field]) {
+            extra["event"][field] = json!(s);
+        }
+    }
+    for (key, field) in [("start_date", "start"), ("end_date", "end")] {
+        if let Some(date) = date_text(&m["event"][field]) {
+            extra["event"][key] = json!(date);
+        }
+    }
+    extra
+}
+
 /// 映射 Crossref 类型到文档类型
 ///
 /// **返回值必须是 `services::doc_type::normalize` 认的标准名**：这里以前返回
@@ -163,7 +268,7 @@ pub(crate) fn parse_crossref_item(message: &Value) -> Option<Value> {
         .and_then(|arr| arr.first())
         .and_then(|v| v.as_i64());
 
-    let source = message["publisher"].as_str().unwrap_or("Crossref").to_string();
+    let source = text(&message["publisher"]).unwrap_or_default();
 
     let journal = match message.get("container-title") {
         Some(v) if v.is_array() => v.as_array().unwrap()
@@ -220,6 +325,42 @@ pub(crate) fn parse_crossref_item(message: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_search_result_to_structured_publication() {
+        let item = json!({
+            "author": [{"given":"Jane", "family":"Doe", "ORCID":"https://orcid.org/1234",
+                        "affiliation":[{"name":"Lab A"}]}, {"name":"IEEE"}],
+            "event": {"name":"Event", "start":{"date-parts":[[2024,3,1]]}},
+            "issued": {"date-parts":[[2024,5]]}, "volume":7, "issue":"S2", "page":"1-5",
+            "ISSN":["1234-5678"], "publisher":"P"
+        });
+        let extra = metadata_extra(&json!({"items":[item]}));
+        assert_eq!(extra["publisher"], "P");
+        assert_eq!(extra["authors"][0]["orcid"], "1234");
+        assert_eq!(extra["authors"][0]["affiliations"], json!(["Lab A"]));
+        assert_eq!(extra["authors"][1]["name"], "IEEE");
+        assert_eq!(extra["event"]["start_date"], "2024-03-01");
+        assert_eq!(extra["published"], "2024-05");
+        assert_eq!(extra["volume"], "7");
+        assert_eq!(extra["issue"], "S2");
+        assert_eq!(extra["pages"], "1-5");
+        assert_eq!(extra["issn"], json!(["1234-5678"]));
+        assert_eq!(metadata_extra(&json!({})), json!({}));
+        assert_eq!(parse_crossref_item(&json!({})).unwrap()["source"], "");
+    }
+
+    #[test]
+    fn arxiv_identifiers_stay_distinct_from_the_publisher() {
+        let extra = metadata_extra(&json!({
+            "arxiv_id":"2501.12345", "arxiv_version":"https://arxiv.org/abs/2501.12345v3",
+            "subject":["math.OC", "eess.SY"]
+        }));
+        assert_eq!(extra["repository"], "arXiv");
+        assert_eq!(extra["version"], "v3");
+        assert_eq!(extra["categories"][1], "eess.SY");
+        assert!(extra.get("publisher").is_none());
+    }
 
     #[test]
     fn parse_collects_deduped_urls() {

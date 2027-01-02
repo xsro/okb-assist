@@ -203,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
     // 初始化数据库
     let db = Database::new(&settings.database_url()).await?;
     db.init().await?;
+    services::metadata::backfill_cache(db.pool(), &settings).await?;
     tracing::info!("数据库初始化完成: {}", settings.database_url());
     let db_arc = Arc::new(db);
 

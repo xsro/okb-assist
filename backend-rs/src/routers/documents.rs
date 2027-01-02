@@ -32,7 +32,7 @@ use crate::services::file_state;
 use crate::services::citation::{self, CitationRecord};
 use crate::auth;
 use crate::routers::pipeline::run_crossref_or_heuristic;
-use crate::services::i18n::{self, list_to_db};
+use crate::services::{i18n, metadata};
 
 use axum::http::{HeaderMap, HeaderValue};
 use tokio::io::{AsyncSeekExt, AsyncReadExt};
@@ -498,7 +498,8 @@ pub struct RuntimeTaskOut {
     pub progress: f64,
 }
 
-const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(year, '') AS INTEGER) AS year, doi, url, source, journal, \
+/// 列表、搜索和批处理只读投影，避免为每个结果再解析一份完整 JSON。
+pub(crate) const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(TRIM(year), '') AS INTEGER) AS year, doi, url, source, journal, \
     keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
     qdrant_collection, vector_db_id, created_at, updated_at, \
     pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
@@ -605,7 +606,7 @@ async fn doc_to_out(doc: &Document, settings: &Settings, db: &Database) -> Docum
 }
 
 pub(crate) async fn fetch_doc(db: &Database, id: i64) -> Result<Option<Document>, String> {
-    sqlx::query_as::<_, Document>(&format!("SELECT {} FROM documents WHERE id = ?", DOC_COLUMNS))
+    sqlx::query_as::<_, Document>(&format!("SELECT {}, meta, meta_revision FROM documents WHERE id = ?", DOC_COLUMNS))
         .bind(id)
         .fetch_optional(db.pool())
         .await
@@ -952,7 +953,12 @@ async fn get_document(
         sync_doc_file_sizes(&db, &settings, id).await;
     }
     match fetch_doc(&db, id).await {
-        Ok(Some(doc)) => (StatusCode::OK, Json(json!(doc_to_out(&doc, &settings, &db).await))).into_response(),
+        Ok(Some(doc)) => {
+            let mut out = json!(doc_to_out(&doc, &settings, &db).await);
+            out["meta"] = metadata::public_meta(&doc);
+            out["meta_revision"] = doc.meta_revision.into();
+            Json(out).into_response()
+        },
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"detail": "Document not found"}))).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e}))).into_response(),
     }
@@ -1035,6 +1041,9 @@ async fn get_public_document(
 /// - 其他值 = 写入（自动去首尾空白，DOI / `doc_type` 额外归一化）。
 #[derive(Debug, Deserialize)]
 pub struct UpdateDocumentBody {
+    #[serde(default, deserialize_with = "de_optional_i18n")]
+    pub meta: Option<Option<Value>>,
+    pub meta_revision: Option<i64>,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -1147,6 +1156,27 @@ async fn update_document(
         }
     };
 
+    if body.meta_revision.is_some_and(|rev| rev != doc.meta_revision) {
+        return metadata_error(sqlx::Error::RowNotFound);
+    }
+    if let Some(raw) = body.meta {
+        if body.meta_revision.is_none() || body.title.is_some() || body.authors.is_some()
+            || body.source.is_some() || body.year.is_some() || body.doi.is_some()
+            || body.journal.is_some() || body.keywords.is_some() || body.abstract_text.is_some()
+            || body.url.is_some() || body.category.is_some() || body.language.is_some()
+            || body.doc_type.is_some() || body.i18n.is_some() {
+            return (StatusCode::BAD_REQUEST,Json(json!({"detail":"替换 meta 必须提供 meta_revision，不能混用扁平字段"}))).into_response();
+        }
+        let meta = match metadata::normalize(raw.unwrap_or(Value::Null), Some(&doc)) {
+            Ok(meta) => meta,
+            Err(detail) => return (StatusCode::BAD_REQUEST, Json(json!({"detail":detail}))).into_response(),
+        };
+        if let Err(e) = metadata::replace(db.pool(), &doc, meta).await {
+            return metadata_error(e);
+        }
+        return get_document(axum::Extension(db), axum::Extension(settings), Path(id)).await;
+    }
+
     macro_rules! merge_text {
         ($field:ident) => {
             if let Some(raw) = body.$field {
@@ -1157,7 +1187,9 @@ async fn update_document(
 
     merge_text!(title);
     merge_text!(authors);
-    merge_text!(source);
+    if let Some(raw) = body.source {
+        metadata::set_source(&mut doc.meta.0, &raw);
+    }
     merge_text!(journal);
     merge_text!(keywords);
     merge_text!(abstract_text);
@@ -1202,6 +1234,9 @@ async fn update_document(
 
     // 年份：`Some(None)` = 显式清空，`Some(Some(y))` = 写入，`None` = 不修改
     if let Some(year) = body.year {
+        if year.is_some_and(|y| !(1000..=2200).contains(&y)) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"detail":"年份需为 1000–2200"}))).into_response();
+        }
         doc.year = year;
     }
 
@@ -1237,38 +1272,18 @@ async fn update_document(
     i18n::drop_translations_equal_to_base(&mut translations, &doc);
     doc.i18n = i18n::to_db(&translations);
 
-    let result = sqlx::query(
-        "UPDATE documents SET title = ?, authors = ?, year = ?, doi = ?, url = ?, source = ?, \
-         journal = ?, keywords = ?, abstract = ?, category = ?, doc_type = ?, language = ?, \
-         i18n = ?, updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(&doc.title)
-    .bind(&doc.authors)
-    .bind(doc.year)
-    .bind(&doc.doi)
-    .bind(&doc.url)
-    .bind(&doc.source)
-    .bind(&doc.journal)
-    .bind(&doc.keywords)
-    .bind(&doc.abstract_text)
-    .bind(&doc.category)
-    .bind(&doc.doc_type)
-    .bind(&doc.language)
-    .bind(&doc.i18n)
-    .bind(id)
-    .execute(db.pool())
-    .await;
-
-    match result {
-        // 回传更新后的完整文档：前端此前把 `{status:"ok"}` 当成 Document 赋回，导致保存后页面字段全空
-        Ok(r) if r.rows_affected() > 0 => {
-            (StatusCode::OK, Json(json!(doc_to_out(&doc, &settings, &db).await))).into_response()
-        }
-        Ok(_) => (StatusCode::NOT_FOUND, Json(json!({"detail": "Document not found"}))).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))).into_response(),
+    if let Err(e) = metadata::save(db.pool(), &doc).await {
+        return metadata_error(e);
     }
+    get_document(axum::Extension(db), axum::Extension(settings), Path(id)).await
 }
 
+fn metadata_error(e: sqlx::Error) -> Response {
+    match e {
+        sqlx::Error::RowNotFound => (StatusCode::CONFLICT, Json(json!({"code":"conflict","detail":"元数据已变化，请重新加载后再保存"}))).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail":e.to_string()}))).into_response(),
+    }
+}
 async fn delete_document(
     axum::Extension(role): axum::Extension<auth::Role>,
     axum::Extension(db): axum::Extension<Arc<Database>>,
@@ -1316,6 +1331,7 @@ pub struct MergeDocumentsBody {
 
 /// 将 source 的非空元数据填充到 target 的空字段中（去重合并时用）。
 fn merge_metadata_into(target: &mut Document, source: &Document) {
+    metadata::fill_missing(&mut target.meta.0, &source.meta.0);
     let fill = |t: &mut Option<String>, s: &Option<String>| {
         if t.as_deref().map_or(true, |v| v.trim().is_empty()) {
             *t = s.clone();
@@ -1388,30 +1404,8 @@ async fn merge_documents(
     }
 
     // 写回合并后的目标元数据
-    let update = sqlx::query(
-        "UPDATE documents SET title = ?, authors = ?, year = ?, doi = ?, url = ?, source = ?, \
-         journal = ?, keywords = ?, abstract = ?, category = ?, doc_type = ?, language = ?, \
-         i18n = ?, updated_at = datetime('now') WHERE id = ?",
-    )
-    .bind(&target.title)
-    .bind(&target.authors)
-    .bind(target.year)
-    .bind(&target.doi)
-    .bind(&target.url)
-    .bind(&target.source)
-    .bind(&target.journal)
-    .bind(&target.keywords)
-    .bind(&target.abstract_text)
-    .bind(&target.category)
-    .bind(&target.doc_type)
-    .bind(&target.language)
-    .bind(&target.i18n)
-    .bind(target.id)
-    .execute(db.pool())
-    .await;
-
-    if let Err(e) = update {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": e.to_string()}))).into_response();
+    if let Err(e) = metadata::save(db.pool(), &target).await {
+        return metadata_error(e);
     }
 
     // 删除源文档：向量点 + 本地文件 + 索引记录 + 数据库记录
@@ -1479,34 +1473,22 @@ fn doc_has_pdf_file(settings: &Settings, doc: &Document) -> bool {
 fn fill_meta_fields(doc: &mut Document, meta: &Value) {
     // 基础列只补空；`*_en` 等翻译按「基础列语言」路由进 `i18n`（统一在 services::i18n）
     i18n::fill_doc_missing(doc, meta);
+    super::pipeline::merge_extract_fields(&mut doc.meta.0, meta, false);
 }
 
 /// 插入新文档记录
 async fn insert_document(db: &Database, doc: &Document) -> Result<i64, String> {
     let now = now_datetime();
     let sql = format!(
-        "INSERT INTO documents (id, filename, file_hash, title, authors, year, doi, url, source, journal, \
-         keywords, abstract, category, doc_type, language, i18n, uploaded_by, created_at, updated_at) \
-         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+        "INSERT INTO documents (id, filename, file_hash, meta, uploaded_by, created_at, updated_at) \
+         SELECT {}, ?, ?, ?, ?, ?, ?",
         NEXT_GAP_ID_SQL
     );
     insert_with_gap_retry(|| {
         sqlx::query(&sql)
             .bind(&doc.filename)
             .bind(&doc.file_hash)
-            .bind(&doc.title)
-            .bind(&doc.authors)
-            .bind(doc.year)
-            .bind(&doc.doi)
-            .bind(&doc.url)
-            .bind(&doc.source)
-            .bind(&doc.journal)
-            .bind(&doc.keywords)
-            .bind(&doc.abstract_text)
-            .bind(&doc.category)
-            .bind(&doc.doc_type)
-            .bind(&doc.language)
-            .bind(&doc.i18n)
+            .bind(sqlx::types::Json(metadata::from_legacy(doc)))
             .bind(&doc.uploaded_by)
             .bind(&now)
             .bind(&now)
@@ -1869,6 +1851,8 @@ pub(crate) async fn ingest_pdf_upload(
     };
 
     let mut doc = Document {
+        meta: Default::default(),
+        meta_revision: 0,
         id: 0,
         filename: filename.clone(),
         file_hash: Some(file_hash),
@@ -2242,6 +2226,8 @@ async fn register_document_by_path(
 
     let uploader = Uploader::from_principal(&principal);
     let mut doc = Document {
+        meta: Default::default(),
+        meta_revision: 0,
         id: 0,
         filename,
         file_hash: Some(file_hash),
@@ -2703,23 +2689,6 @@ async fn insert_imported_document(
     uploader: &Uploader,
 ) -> Result<i64, String> {
     let now = now_datetime();
-    // `authors` / `keywords` 列统一存 `; ` 分隔纯文本（不用 JSON 数组字符串）
-    let authors = if rec.authors.is_empty() {
-        None
-    } else {
-        Some(list_to_db(&rec.authors))
-    };
-    let keywords = if rec.keywords.is_empty() {
-        None
-    } else {
-        Some(list_to_db(&rec.keywords))
-    };
-    // `source` 列沿用 Crossref 的语义（出版社），没有出版社时标出来源
-    let source = if rec.publisher.trim().is_empty() {
-        "bibtex".to_string()
-    } else {
-        rec.publisher.trim().to_string()
-    };
     let doi = normalize_doi(&rec.doi);
     let filename = import_filename(rec, format.file_ext());
     // `bibtex::doc_type_of` 已经产出标准名，这里再归一一次作为双保险（以后改了映射表也不会漏）
@@ -2733,27 +2702,26 @@ async fn insert_imported_document(
     };
 
     // 复用最小可用 ID（与上传/登记路径一致）：空号在 INSERT 语句内计算，并发安全
-    let url = urls::normalize_db(&rec.url);
+    let mut meta = json!({
+        "title":rec.title, "year":rec.year, "doi":doi, "url":rec.url,
+        "authors":rec.authors.iter().map(|s|json!({"name":s})).collect::<Vec<_>>(),
+        "keywords":rec.keywords, "type":doc_type, "language":rec.language,
+        "abstract":rec.abstract_text, "container_title":rec.journal,
+        "publisher":rec.publisher,
+    });
+    if let Some(extra) = rec.extra.as_object() {
+        meta.as_object_mut().unwrap().extend(extra.clone());
+    }
+    let meta = sqlx::types::Json(metadata::normalize(meta, None)?);
     let sql = format!(
-        "INSERT INTO documents (id, filename, title, authors, year, doi, url, source, journal, keywords, abstract, \
-         doc_type, language, pdf_health, pdf_health_message, fs_synced_at, created_at, updated_at, uploaded_by) \
-         SELECT {}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'missing', ?, ?, ?, ?, ?",
+        "INSERT INTO documents (id, filename, meta, pdf_health, pdf_health_message, fs_synced_at, created_at, updated_at, uploaded_by) \
+         SELECT {}, ?, ?, 'missing', ?, ?, ?, ?, ?",
         NEXT_GAP_ID_SQL
     );
     insert_with_gap_retry(|| {
         sqlx::query(&sql)
             .bind(&filename)
-            .bind(non_empty_str(&rec.title))
-            .bind(&authors)
-            .bind(rec.year)
-            .bind(&doi)
-            .bind(&url)
-            .bind(&source)
-            .bind(non_empty_str(&rec.journal))
-            .bind(&keywords)
-            .bind(non_empty_str(&rec.abstract_text))
-            .bind(&doc_type)
-            .bind(non_empty_str(&rec.language))
+            .bind(&meta)
             .bind(format!("未上传 PDF（条目来自 {} 导入）", format.origin_label()))
             // 导入时就知道没有 PDF：直接记下同步时间，三个 size 保持 NULL = 全部 absent
             .bind(&now)
@@ -2765,15 +2733,6 @@ async fn insert_imported_document(
     .await
 }
 
-/// 空串落库为 `NULL`（列表/筛选用不上空字符串）
-fn non_empty_str(value: &str) -> Option<&str> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
 
 /// 没有 PDF 时用引用键占位（形如 `li2020control.bib` / `meng2025cooperative.csv`），并去掉路径分隔符等危险字符
 fn import_filename(rec: &bibtex::BibRecord, ext: &str) -> String {
@@ -5233,7 +5192,7 @@ async fn get_citation(
     };
 
     let source_arg = query.source.as_deref().unwrap_or("auto").trim().to_lowercase();
-    let network_record = if source_arg == "document" {
+    let network_record = if source_arg != "crossref" {
         None
     } else {
         read_network_record(&settings, id)
@@ -5657,6 +5616,7 @@ mod tests {
         }
 
         let rec = bibtex::BibRecord {
+            extra: json!({}),
             key: "li2020".to_string(),
             title: "测试条目".to_string(),
             authors: vec!["张三".to_string()],
@@ -5679,6 +5639,8 @@ mod tests {
 
     fn test_doc(filename: &str) -> Document {
         Document {
+            meta: Default::default(),
+            meta_revision: 0,
             id: 0,
             filename: filename.to_string(),
             file_hash: None,

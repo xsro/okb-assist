@@ -15,6 +15,25 @@ Now it only a place for manage papers, parse to markdowns and serve as MCP.
   - `mutool`（默认）：调用外部命令行，能检出 xref 损坏/截断等结构问题；
   - `mupdf`：使用内置库，只有 `--features mupdf` 编出来的二进制才能选（否则配置页里该项置灰）。
 
+## 从旧版升级：文献元数据 v1
+
+**首次启动新版后端会自动迁移数据库。请先停服，备份运行库和文件目录，并确认有足够空间容纳旧表快照和 SQLite 事务。** 用 SQLite 的 `.backup` 生成一致的副本（路径按 `system.json` 调整），不要只复制仍有未合并 WAL 的主文件。例如在 `backend-rs/`：
+
+```bash
+sqlite3 data/okb_assist.db ".backup 'okb-before-meta.db'"
+sqlite3 okb-before-meta.db "PRAGMA integrity_check;"
+```
+
+- **同时更新前后端**。数据库需要 SQLite 3.38+（含 JSON 函数）；旧库迁移时会在事务中备份原表为 `documents_meta_legacy`，保留 ID、文件事实、用户归属和索引。此快照不是整库备份。首次启动可能较慢，尤其在小型设备上。
+- 随后只读本地网络记录，按归一化 DOI 核对后补充缺失的出版信息，不联网。没有可靠依据的原 `source` 保留在 `meta.legacy.source`，不会猜成出版商。可在文档管理中核对学校、出版商及机构。
+- 升级后检查文献总数、几个已知 DOI、作者和双语字段，并执行 `PRAGMA foreign_key_check;`。如需回滚，停服，保留升级后的库及同名 WAL/SHM 文件，**将升级前的完整备份恢复到干净位置**，配套恢复文件目录和旧程序。不要用旧程序写新版数据库。回滚不会自动合并升级后的新修改。
+
+### 书目字段与 API
+
+登录后 `GET /assist/api/documents/:id` 返回 `meta` 和 `meta_revision`。管理员编辑时先获取详情，在原对象上修改后将 **完整** `{meta, meta_revision}` 提交给同路径 PUT；遗漏字段会被删除。版本过期返回 409，需重新读取后合并。旧版扁平 PUT 仍按给出的字段更新，不能与完整对象混用。列表与访客详情不返回整个对象。
+
+`meta.schema_version=1`，`type` 使用 Zotero 类型名，`authors` 是人员对象数组（`name` 或 `given`/`family`），`keywords`、`isbn`、`issn` 是文本数组。期刊、论文集、章节所属书名共用 `container_title`，会议名称为 `event.name`，学校、机构、出版商分别为 `university`、`institution`、`publisher`。扩展字段可在高级 JSON 中编辑。默认引用使用已保存的书目；`source=crossref` 可显式选择网络缓存。
+
 ## 后端（Rust）
 
 后端代码位于 `backend-rs/` 目录，使用 Cargo 启动：

@@ -223,10 +223,21 @@
       </div>
     </div>
 
-    <!-- 元数据编辑：覆盖 documents 的全部 16 个元数据列（文件事实列不在此处） -->
     <div class="section">
-      <h3>编辑元数据</h3>
-      <p class="form-hint">留空即清空该字段；DOI 会自动去掉 <code>https://doi.org/</code> 等前缀，文档类型会映射到 Zotero 标准类型名。</p>
+      <div class="action-buttons">
+        <h3>编辑元数据</h3>
+        <button v-if="revision !== null && rawDraft === null" class="btn btn-sm btn-outline" :disabled="saving" @click="editJson">高级 JSON</button>
+      </div>
+      <p v-if="revision === null" class="form-hint">未获取到完整元数据和版本号，无法安全编辑。请刷新页面并确认后端已升级。</p>
+      <fieldset v-else class="metadata-editor" :disabled="saving" @input="markDirty">
+      <div v-if="rawDraft !== null" class="form-group">
+        <label for="raw-meta">完整元数据 JSON（包含其他扩展字段）</label>
+        <p class="form-hint">保存将用此对象整体替换当前书目。取消将回到打开 JSON 前的表单草稿。</p>
+        <textarea id="raw-meta" v-model="rawDraft" rows="22" spellcheck="false"></textarea>
+        <button class="btn btn-sm btn-outline" @click="rawDraft = null">取消 JSON 编辑</button>
+      </div>
+      <template v-else>
+      <p class="form-hint">留空即清空该字段。更换类型会调整推荐字段，保留已有信息。可在高级 JSON 中查看和编辑所有扩展字段。</p>
 
       <h4 class="form-subtitle">书目</h4>
       <div class="form-row">
@@ -236,7 +247,7 @@
         </div>
         <div class="form-group">
           <label>文档类型</label>
-          <select v-model="form.doc_type" class="doc-type-select">
+          <select v-model="form.type" class="doc-type-select">
             <option value="">（未设置）</option>
             <!-- 历史遗留值不在标准词表里时单独列出来，避免打开编辑页就被悄悄改掉 -->
             <option v-if="legacyDocType" :value="legacyDocType">
@@ -260,10 +271,6 @@
         </div>
       </div>
       <div class="form-row">
-        <div class="form-group">
-          <label>来源（出版者 / 学位授予单位）</label>
-          <input v-model="form.source" type="text" />
-        </div>
         <div class="form-group">
           <label>分类</label>
           <input v-model="form.category" type="text" />
@@ -293,15 +300,26 @@
       </div>
       <div class="form-group">
         <label>作者</label>
-        <input v-model="form.authors" type="text" placeholder="多位作者用 ; 或 , 分隔" />
+        <CreatorList v-model="form.authors" label="作者" />
       </div>
-      <div class="form-group">
-        <label>期刊</label>
-        <input v-model="form.journal" type="text" />
+
+      <h4 class="form-subtitle">出版与类型信息</h4>
+      <div class="metadata-fields">
+        <div v-for="field in fields" :key="field.key" class="form-group" :class="{ wide: field.kind === 'creators' || field.key === 'container_title' }">
+          <label :for="`meta-${field.key}`">{{ field.label }}</label>
+          <p v-if="!field.editable" class="form-hint">{{ field.text }}（请在高级 JSON 中编辑）</p>
+          <CreatorList v-else-if="field.kind === 'creators'" :label="field.label" :model-value="form[field.key] as Creator[] | undefined"
+            @update:model-value="setCreators(field.key, $event)" />
+          <input v-else :id="`meta-${field.key}`" :value="field.text" :type="field.kind === 'number' ? 'number' : 'text'"
+            :placeholder="field.kind === 'list' ? '多项用分号分隔' : ''"
+            @change="setField(form, field, ($event.target as HTMLInputElement).value)" />
+        </div>
       </div>
+      <p v-if="legacySource" class="form-hint">历史来源（含义待核对）：{{ legacySource }}。可在高级 JSON 的 legacy.source 中查看或修改。</p>
+      <h4 class="form-subtitle">摘要与关键词</h4>
       <div class="form-group">
         <label>关键词</label>
-        <input v-model="form.keywords" type="text" placeholder="多个关键词用 ; 分隔" />
+        <input :value="form.keywords?.join('; ')" type="text" placeholder="多个关键词用 ; 分隔" @change="form.keywords = parseList(($event.target as HTMLInputElement).value)" />
       </div>
       <div class="form-group">
         <label>摘要</label>
@@ -316,7 +334,7 @@
         hint="基础字段按 PDF 主要语言；这里存其他语言的译名"
       >
         <p class="form-hint">
-          上方基础字段存 PDF 的主要语言文本，翻译存这里（语言码 → 标题/作者/期刊/关键词/摘要）。
+          上方基础字段存 PDF 的主要语言文本，翻译存这里（语言码 → 标题/作者/所属出版物/关键词/摘要）。
           保存时会去空白、合并重复语言、忽略空语言；与基础字段完全相同的译名会自动丢弃。
         </p>
 
@@ -352,7 +370,7 @@
             <input v-model="row.fields.authors" type="text" placeholder="多位作者用 ; 分隔" />
           </div>
           <div class="form-group">
-            <label>{{ langLabel(row.lang) || '' }}期刊</label>
+            <label>{{ langLabel(row.lang) || '' }}{{ containerLabel(form.type) }}</label>
             <input v-model="row.fields.journal" type="text" />
           </div>
           <div class="form-group">
@@ -368,7 +386,13 @@
         <button class="btn btn-sm btn-outline" @click="addLang()">＋ 添加语言</button>
       </CollapsiblePanel>
 
-      <button class="btn" @click="saveMetadata" :disabled="saving">{{ saving ? '保存中…' : '保存' }}</button>
+      </template>
+      <div v-if="conflict" class="doc-error-banner" role="alert">
+        元数据已被其他操作更新，当前草稿未覆盖。请先复制需要保留的信息，再加载最新版本。
+        <button class="btn btn-outline btn-sm" @click="reloadMetadata">放弃草稿并重新加载</button>
+      </div>
+      <button class="btn" @click="saveMetadata" :disabled="conflict">{{ saving ? '保存中…' : '保存' }}</button>
+      </fieldset>
     </div>
 
   </div>
@@ -407,7 +431,9 @@ import CollapsiblePanel from '@/components/CollapsiblePanel.vue'
 import { checkDocumentPdfHealth } from '@/api/admin'
 import { langLabel, normalizeLangKey } from '@/utils/lang'
 import { toHalfWidth } from '@/utils/text'
-import type { Document, I18nFields } from '@/types/document'
+import type { Creator, Document, DocumentDetail, I18nFields, Metadata } from '@/types/document'
+import CreatorList from '@/components/CreatorList.vue'
+import { cleanMetadata, containerLabel, fieldText, metadataFields, parseList, setField } from '@/utils/metadata'
 import { deriveDocStatus } from '@/utils/docStatus'
 import {
   DOC_TYPE_OPTIONS,
@@ -428,7 +454,16 @@ const doc = ref<Document | null>(null)
 
 /** 状态由前端推导（后端只给文件事实与运行时字段） */
 const derivedStatus = computed(() => (doc.value ? deriveDocStatus(doc.value) : null))
-const form = ref<Partial<Document>>({})
+const form = ref<Metadata>({ schema_version: 1 })
+const revision = ref<number | null>(null)
+const rawDraft = ref<string | null>(null)
+const conflict = ref(false)
+const fields = computed(() => metadataFields(form.value))
+const legacySource = computed(() => (form.value.legacy as { source?: string } | undefined)?.source)
+
+function setCreators(key: string, people: Creator[]) {
+  form.value[key] = people
+}
 /**
  * 翻译（`i18n`）的编辑缓冲：一种语言一行，与基础字段一起提交。
  * 只放已存在的语言，用户可自由增删/改语言码（en / ja / fr …）。
@@ -476,7 +511,7 @@ const saving = ref(false)
 const docTypeOptions = ref<DocTypeOption[]>([...DOC_TYPE_OPTIONS])
 /** 当前值不在标准词表里（历史脏值）时单独展示，避免用户以为丢了数据 */
 const legacyDocType = computed(() => {
-  const value = (form.value.doc_type || '').trim()
+  const value = (form.value.type || '').trim()
   if (!value) return ''
   return docTypeOptions.value.some((o) => o.value === value) ? '' : value
 })
@@ -571,13 +606,40 @@ async function loadIndexes() {
   }
 }
 
-async function load() {
+// 文件同步与后台任务会触发详情刷新，不能用新版本号搭配旧草稿或覆盖进行中的编辑。
+let dirty = false
+let loadSequence = 0
+function markDirty() {
+  dirty = true
+}
+watch([form, i18nLangs], markDirty, { deep: true, flush: 'sync' })
+
+function resetDraft(detail: DocumentDetail) {
+  revision.value = detail.meta && Number.isInteger(detail.meta_revision) ? detail.meta_revision : null
+  form.value = detail.meta ? JSON.parse(JSON.stringify(detail.meta)) : { schema_version: 1 }
+  loadI18nRows(form.value.i18n)
+  rawDraft.value = null
+  conflict.value = false
+  dirty = false
+}
+
+async function reloadMetadata() {
+  if (confirm('确定放弃当前修改并载入最新版本？')) await load(true)
+}
+
+async function load(discardDraft = false) {
   const id = parseInt(route.params.id as string)
   if (!requireToken()) return
   try {
-    doc.value = await getDocument(id)
-    form.value = { ...doc.value }
-    loadI18nRows(doc.value.i18n)
+    const sequence = ++loadSequence
+    const detail = await getDocument(id)
+    if (sequence !== loadSequence || id !== Number(route.params.id)) return
+    if (doc.value?.id !== id || discardDraft || (!dirty && rawDraft.value === null && !saving.value)) {
+      resetDraft(detail)
+    } else if (revision.value !== detail.meta_revision) {
+      conflict.value = true
+    }
+    doc.value = detail
     healthResult.value = null
     await loadIndexes()
   } catch (err) {
@@ -654,35 +716,26 @@ async function removeDocument() {
 
 async function saveMetadata() {
   const id = parseInt(route.params.id as string)
-  if (saving.value) return
+  if (saving.value || doc.value?.id !== id || revision.value === null || conflict.value) return
   saving.value = true
   try {
-    // 后端返回更新后的完整文档，直接赋回即可（旧实现把 {status:"ok"} 当成 Document，保存后整页字段变空）
-    const updated = await updateDocument(id, buildMetadataPayload())
-    if (updated && typeof updated.id === 'number') {
-      doc.value = updated
-      form.value = { ...updated }
-      loadI18nRows(updated.i18n)
-      await loadIndexes()
-    } else {
-      // 兼容旧后端（只回 {status:"ok"}）：重新拉一次，保证页面状态与数据库一致
-      await load()
-    }
+    const meta: Metadata = rawDraft.value === null ? buildMetadataPayload() : JSON.parse(rawDraft.value)
+    if (!meta || Array.isArray(meta) || typeof meta !== 'object') throw new Error('元数据必须是 JSON 对象')
+    const updated = await updateDocument(id, { meta, meta_revision: revision.value })
+    if (id !== Number(route.params.id)) return
+    ++loadSequence
+    doc.value = updated
+    resetDraft(updated)
     showSuccess('元数据已保存')
   } catch (err) {
-    showError(getErrorMessage(err))
+    if (id !== Number(route.params.id)) return
+    if ((err as { response?: { status?: number } }).response?.status === 409) conflict.value = true
+    else showError(err instanceof SyntaxError ? `JSON 格式错误：${err.message}` : getErrorMessage(err))
   } finally {
     saving.value = false
   }
 }
 
-/**
- * 只提交元数据字段（白名单）。
- *
- * 不再把整份 `DocumentOut`（含 id / 文件事实 / 健康状态等）发回后端：
- * 那些是非元数据列，混在里面只会让人误以为能改。
- * 空串/空值 = 清空该字段（后端把空串写为 NULL）。
- */
 /**
  * DOI 输入：自动把全角字符（中文输入法下的 ．／：（） 等）转成半角。
  *
@@ -702,25 +755,15 @@ function onDoiInput(e: Event) {
   }
 }
 
-function buildMetadataPayload(): Partial<Document> {
-  const f = form.value
-  const text = (v: unknown) => (v === null || v === undefined ? '' : String(v))
-  return {
-    title: text(f.title),
-    authors: text(f.authors),
-    journal: text(f.journal),
-    keywords: text(f.keywords),
-    abstract: text(f.abstract),
-    i18n: buildI18nPayload(),
-    year: yearPayload(f.year),
-    doc_type: text(f.doc_type),
-    // 兜底：万一不是走输入框（脚本赋值 / 自动填充），保存前再转一次全角
-    doi: toHalfWidth(text(f.doi)),
-    url: text(f.url),
-    source: text(f.source),
-    category: text(f.category),
-    language: text(f.language)
-  } as Partial<Document>
+function buildMetadataPayload(): Metadata {
+  const meta = cleanMetadata(form.value)
+  if (meta.doi) meta.doi = toHalfWidth(meta.doi)
+  meta.i18n = buildI18nPayload() ?? undefined
+  return meta
+}
+
+function editJson() {
+  rawDraft.value = JSON.stringify(buildMetadataPayload(), null, 2)
 }
 
 /**
@@ -738,8 +781,9 @@ function buildI18nPayload(): Record<string, I18nFields> | null {
   for (const row of i18nLangs.value) {
     const lang = normalizeLangKey(row.lang)
     if (!lang) continue
-    const fields: I18nFields = {}
+    const fields: I18nFields = { ...row.fields }
     for (const key of I18N_FIELD_KEYS) {
+      delete fields[key]
       const value = String(row.fields?.[key] ?? '').trim()
       if (!value) continue
       // 与基础列同一段文字（英文文献的 en 镜像、重复填写）不入库
@@ -767,9 +811,9 @@ function baseFields(): I18nFields {
   const text = (v: unknown) => (v === null || v === undefined ? '' : String(v).trim())
   return {
     title: text(f.title),
-    authors: text(f.authors),
-    journal: text(f.journal),
-    keywords: text(f.keywords),
+    authors: fieldText(f.authors),
+    journal: text(f.container_title),
+    keywords: fieldText(f.keywords),
     abstract: text(f.abstract)
   }
 }
@@ -782,15 +826,6 @@ function baseLang(): string {
   const declared = normalizeLangKey(form.value.language)
   if (declared) return declared
   return /[\u4e00-\u9fff]/.test(String(form.value.title ?? '')) ? 'zh' : ''
-}
-
-/** 年份：`<input type="number">` 清空后是空串，必须转成 null（否则后端反序列化整次请求 422） */
-function yearPayload(v: unknown): number | null {
-  if (v === null || v === undefined) return null
-  const s = String(v).trim()
-  if (s === '') return null
-  const n = Number(s)
-  return Number.isFinite(n) ? Math.trunc(n) : null
 }
 
 function selectReplacePdf() {
@@ -914,7 +949,10 @@ async function rehash() {
   }
 }
 
-watch(() => route.params.id, load)
+watch(() => route.params.id, () => {
+  doc.value = null
+  load()
+})
 onMounted(() => {
   loadVectorDbs()
   loadDocTypeOptions()
@@ -1203,6 +1241,21 @@ function formatFile(size: number | null): string {
   flex-shrink: 0;
   font-size: 16px;
 }
+
+.metadata-editor {
+  min-width: 0;
+  border: none;
+  padding: 0;
+  margin: 0;
+}
+.metadata-fields {
+  display: grid;
+  gap: 0 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
+}
+.metadata-fields .wide { grid-column: 1 / -1; }
+.metadata-fields .form-group { min-width: 0; overflow-wrap: anywhere; }
+#raw-meta { font-family: monospace; resize: vertical; }
 
 .form-row {
   display: flex;

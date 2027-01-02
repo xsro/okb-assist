@@ -9,6 +9,7 @@
 //! - `@string` 宏、`@comment` / `@preamble`（跳过）。
 
 use std::collections::HashMap;
+use serde_json::{json, Value};
 
 use super::crossref::{normalize_doi, strip_markup};
 
@@ -59,13 +60,7 @@ impl BibEntry {
             title = format!("{}: {}", title, subtitle);
         }
 
-        let authors = {
-            let raw = self
-                .field("author")
-                .or_else(|| self.field("editor"))
-                .unwrap_or("");
-            split_authors(&decode_latex(raw))
-        };
+        let (authors, creators) = split_authors(self.field("author").unwrap_or_default());
 
         let year = self
             .field("year")
@@ -84,7 +79,7 @@ impl BibEntry {
         };
 
         let journal = self.text_any(&["journal", "journaltitle", "booktitle", "container-title"]);
-        let publisher = self.text_any(&["publisher", "school", "institution", "organization"]);
+        let publisher = self.text("publisher");
 
         let keywords = split_keywords(
             &self
@@ -102,7 +97,15 @@ impl BibEntry {
             return None;
         }
 
+        let mut extra = self.metadata_extra(&doc_type);
+        if !creators.is_empty() {
+            extra["authors"] = Value::Array(creators);
+        }
+        if !publisher.is_empty() {
+            extra["publisher"] = json!(publisher);
+        }
         Some(BibRecord {
+            extra,
             key: self.key.clone(),
             title,
             authors,
@@ -117,6 +120,71 @@ impl BibEntry {
             language,
         })
     }
+
+    /// 只映射书目字段，不把附件路径、个人笔记等私有的 BibTeX 扩展带入文献。
+    fn metadata_extra(&self, doc_type: &str) -> Value {
+        let mut extra = json!({});
+        let number = match doc_type {
+            "report" => "report_number",
+            "patent" => "patent_number",
+            _ => "issue",
+        };
+        for (key, field) in [
+            ("university", "school"), ("institution", "institution"),
+            ("organization", "organization"), ("volume", "volume"),
+            (number, "number"), ("issue", "issue"), ("pages", "pages"),
+            ("edition", "edition"), ("chapter", "chapter"), ("series", "series"),
+            ("article_number", "eid"), ("published", "date"),
+        ] {
+            let text = self.text(field);
+            if !text.is_empty() {
+                extra[key] = Value::String(text);
+            }
+        }
+        let place = self.text_any(&["address", "location"]);
+        if !place.is_empty() {
+            let key = if doc_type == "thesis" { "place" } else { "publisher_place" };
+            extra[key] = Value::String(place);
+        }
+        if doc_type == "thesis" {
+            let degree = self.text_any(&["degree", "type"]);
+            let degree = match (degree.as_str(), self.entry_type.as_str()) {
+                ("", "phdthesis") => "博士",
+                ("", "mastersthesis") => "硕士",
+                (text, _) => text,
+            };
+            if !degree.is_empty() {
+                extra["degree"] = json!(degree);
+            }
+        }
+        for key in ["issn", "isbn"] {
+            let ids = split_keywords(&self.text(key));
+            if !ids.is_empty() {
+                extra[key] = json!(ids);
+            }
+        }
+        for (key, field) in [("editors", "editor"), ("advisors", "advisor")] {
+            if let Some(raw) = self.field(field) {
+                let (_, creators) = split_authors(raw);
+                if !creators.is_empty() {
+                    extra[key] = Value::Array(creators);
+                }
+            }
+        }
+        for (key, field) in [("name", "eventtitle"), ("location", "venue")] {
+            let text = self.text(field);
+            if !text.is_empty() {
+                extra["event"][key] = Value::String(text);
+            }
+        }
+        let date = self.text("eventdate");
+        for (key, text) in ["start_date", "end_date"].iter().zip(date.split('/')) {
+            if !text.trim().is_empty() {
+                extra["event"][*key] = json!(text.trim());
+            }
+        }
+        extra
+    }
 }
 
 /// 由 BibTeX 条目提炼出的文档元数据（对应 `documents` 表的可见字段）
@@ -130,8 +198,10 @@ pub struct BibRecord {
     /// BibTeX `url` 字段（多个 URL 用换行分隔，由 `services::urls` 规整）
     pub url: String,
     pub journal: String,
-    /// 出版社（`documents.source` 列复用它，供引用条目使用）
+    /// 出版社，不把学校、机构、主办方混入此字段。
     pub publisher: String,
+    /// 结构化人员和类型相关扩展，入库时写入标准 meta。
+    pub extra: Value,
     pub keywords: Vec<String>,
     pub abstract_text: String,
     /// Zotero 标准类型名（`journalArticle` / `book` / ...）
@@ -483,57 +553,50 @@ fn read_value(sc: &mut Scanner, macros: &HashMap<String, String>) -> String {
 
 // ── 字段规范化 ──────────────────────────────────────────
 
-/// 拆分 `author` 字段：BibTeX 用 ` and ` 分隔姓名
-fn split_authors(raw: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+/// 先按顶层 `and` 拆分，再解 LaTeX，避免把 `{Research and Development}` 拆成两个人。
+fn split_authors(raw: &str) -> (Vec<String>, Vec<Value>) {
+    let mut out = Vec::new();
+    let mut creators = Vec::new();
     let mut current = String::new();
-    for token in raw.split_whitespace() {
-        if token.eq_ignore_ascii_case("and") {
-            push_author(&mut out, &current);
+    let mut depth = 0usize;
+    for token in raw.split_whitespace().chain(std::iter::once("")) {
+        if token.is_empty() || (depth == 0 && token.eq_ignore_ascii_case("and")) {
+            let literal = current.starts_with('{') && current.ends_with('}');
+            let text = decode_latex(&current);
             current.clear();
+            if text.is_empty() {
+                continue;
+            }
+            // 只有明确的「姓, 名」才拆分，避免猜测机构作者、后缀和复姓。
+            let mut parts = text.split(',').map(str::trim);
+            if let (Some(family), Some(given), None) = (parts.next(), parts.next(), parts.next()) {
+                if !literal && !family.is_empty() && !given.is_empty() {
+                    creators.push(json!({"family": family, "given": given}));
+                    out.push(if has_cjk(family) {
+                        format!("{family}{given}")
+                    } else {
+                        format!("{given} {family}")
+                    });
+                    continue;
+                }
+            }
+            creators.push(json!({"name": text}));
+            out.push(text);
         } else {
+            for c in token.chars() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
             if !current.is_empty() {
                 current.push(' ');
             }
             current.push_str(token);
         }
     }
-    push_author(&mut out, &current);
-    out
-}
-
-fn push_author(out: &mut Vec<String>, raw: &str) {
-    let name = normalize_author_name(raw);
-    if !name.is_empty() {
-        out.push(name);
-    }
-}
-
-/// `Last, First` → `First Last`（中文姓名保持原样拼在一起）
-fn normalize_author_name(raw: &str) -> String {
-    let name = collapse_ws(raw).trim_matches(',').trim().to_string();
-    if !name.contains(',') {
-        return name;
-    }
-    let parts: Vec<&str> = name
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    match parts.len() {
-        0 => String::new(),
-        1 => parts[0].to_string(),
-        _ => {
-            let family = parts[0];
-            // `von Last, Jr, First`：最后一段是名，中间的 Jr 之类后缀丢弃
-            let given = parts[parts.len() - 1];
-            if has_cjk(family) {
-                format!("{}{}", family, given)
-            } else {
-                format!("{} {}", given, family).trim().to_string()
-            }
-        }
-    }
+    (out, creators)
 }
 
 /// 年份：取前 4 位数字并限定在 1000–2200（`2020-05-01` / `{2020}` / `2020` 都适用）
@@ -1051,6 +1114,32 @@ mod tests {
         assert_eq!(rec.keywords, vec!["space robot", "predefined-time", "control"]);
         assert_eq!(rec.abstract_text, "We study the problem.");
         assert_eq!(rec.doc_type, "journalArticle");
+    }
+
+    #[test]
+    fn preserves_roles_and_publication_fields() {
+        let parsed = parse_bibtex(r#"
+            @mastersthesis{k, title={T}, school={School A}, institution={Lab B},
+                author={Li, Wei and {Research and Development}}, editor={Wu, Ming}}
+            @inproceedings{key, title={Conference}, publisher={P}, organization={O},
+                eventtitle={Event}, venue={Singapore}, eventdate={2025-04-12/2025-04-13},
+                volume={12}, number={1}, pages={42--45}, isbn={123;456}}
+        "#);
+        let thesis = parsed.entries[0].to_record().unwrap();
+        assert!(thesis.publisher.is_empty());
+        assert_eq!(thesis.extra["university"], "School A");
+        assert_eq!(thesis.extra["institution"], "Lab B");
+        assert_eq!(thesis.extra["degree"], "硕士");
+        assert_eq!(thesis.extra["authors"][0]["family"], "Li");
+        assert_eq!(thesis.extra["authors"][1]["name"], "Research and Development");
+        assert_eq!(thesis.extra["editors"][0]["given"], "Ming");
+        let conf = parsed.entries[1].to_record().unwrap().extra;
+        assert_eq!(conf["publisher"], "P");
+        assert_eq!(conf["organization"], "O");
+        assert_eq!(conf["issue"], "1");
+        assert_eq!(conf["volume"], "12");
+        assert_eq!(conf["isbn"], json!(["123", "456"]));
+        assert_eq!(conf["event"]["end_date"], "2025-04-13");
     }
 
     #[test]

@@ -73,7 +73,7 @@
           <th v-if="visibleColumns.id">ID</th>
           <th v-if="visibleColumns.title">标题</th>
           <th v-if="visibleColumns.authors">作者</th>
-          <th v-if="visibleColumns.journal">期刊</th>
+          <th v-if="visibleColumns.journal">所属出版物</th>
           <th v-if="visibleColumns.year">年份</th>
           <th v-if="visibleColumns.doc_type">类型</th>
           <th v-if="visibleColumns.status">状态</th>
@@ -404,7 +404,7 @@ async function copyText(text: string): Promise<boolean> {
 
 /**
  * 复制引用条目：按需向后端要一份（不缓存），生成失败/剪贴板不可用时提示原因。
- * source 固定 auto：有 Crossref 记录用 Crossref，否则退化为库内元数据。
+ * source 固定 auto：使用当前已保存的文献元数据。
  */
 async function copyCitation(doc: Document, format: CitationFormat) {
   const key = `${doc.id}:${format}`
@@ -438,7 +438,7 @@ const allColumns: ColumnDef[] = [
   { key: 'id', label: 'ID' },
   { key: 'title', label: '标题' },
   { key: 'authors', label: '作者' },
-  { key: 'journal', label: '期刊/会议名' },
+  { key: 'journal', label: '所属出版物' },
   { key: 'year', label: '年份' },
   { key: 'doc_type', label: '类型' },
   { key: 'status', label: '文件' },

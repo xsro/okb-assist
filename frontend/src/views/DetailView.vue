@@ -33,8 +33,8 @@
       <!-- 桌面端表格 -->
       <table v-if="!isMobile" class="info-table">
         <tr v-if="!isGuest"><th>ID</th><td>{{ doc?.id }}</td></tr>
-        <tr><th>作者</th><td>{{ meta.authors || '-' }}</td></tr>
-        <tr><th>期刊</th><td>{{ meta.journal || '-' }}</td></tr>
+        <tr><th>作者</th><td>{{ authorText || '-' }}</td></tr>
+        <tr v-if="meta.journal"><th>{{ containerLabel(meta.doc_type) }}</th><td>{{ meta.journal }}</td></tr>
         <tr><th>年份</th><td>{{ meta.year || '-' }}</td></tr>
         <tr><th>文档类型</th><td>{{ docTypeText || '-' }}</td></tr>
         <tr>
@@ -56,13 +56,14 @@
           </td>
         </tr>
         <tr><th>关键词</th><td>{{ meta.keywords || '-' }}</td></tr>
-        <tr v-if="meta.source"><th>来源</th><td>{{ meta.source }}</td></tr>
+        <tr v-for="row in extraFields" :key="row.key"><th>{{ row.label }}</th><td>{{ row.text }}</td></tr>
+        <tr v-if="sourceText"><th>来源</th><td>{{ sourceText }}</td></tr>
         <tr v-if="meta.category"><th>分类</th><td>{{ meta.category }}</td></tr>
         <tr v-if="meta.language"><th>语言</th><td>{{ meta.language }}</td></tr>
         <template v-for="t in translations" :key="`table-${t.lang}`">
           <tr v-if="t.title"><th>{{ t.label }}标题</th><td>{{ t.title }}</td></tr>
           <tr v-if="t.authors"><th>{{ t.label }}作者</th><td>{{ t.authors }}</td></tr>
-          <tr v-if="t.journal"><th>{{ t.label }}期刊</th><td>{{ t.journal }}</td></tr>
+          <tr v-if="t.journal"><th>{{ t.label }}{{ containerLabel(meta.doc_type) }}</th><td>{{ t.journal }}</td></tr>
           <tr v-if="t.keywords"><th>{{ t.label }}关键词</th><td>{{ t.keywords }}</td></tr>
         </template>
         <!-- 以下为文件/库内部信息：仅登录用户可见 -->
@@ -116,10 +117,10 @@
         </div>
         <div class="info-row">
           <span class="info-label">作者</span>
-          <span class="info-value">{{ meta.authors || '-' }}</span>
+          <span class="info-value">{{ authorText || '-' }}</span>
         </div>
-        <div class="info-row">
-          <span class="info-label">期刊</span>
+        <div v-if="meta.journal" class="info-row">
+          <span class="info-label">{{ containerLabel(meta.doc_type) }}</span>
           <span class="info-value">{{ meta.journal || '-' }}</span>
         </div>
         <div class="info-row">
@@ -152,9 +153,13 @@
           <span class="info-label">关键词</span>
           <span class="info-value">{{ meta.keywords || '-' }}</span>
         </div>
-        <div v-if="meta.source" class="info-row">
+        <div v-for="row in extraFields" :key="row.key" class="info-row">
+          <span class="info-label">{{ row.label }}</span>
+          <span class="info-value">{{ row.text }}</span>
+        </div>
+        <div v-if="sourceText" class="info-row">
           <span class="info-label">来源</span>
-          <span class="info-value">{{ meta.source }}</span>
+          <span class="info-value">{{ sourceText }}</span>
         </div>
         <div v-if="meta.category" class="info-row">
           <span class="info-label">分类</span>
@@ -174,7 +179,7 @@
             <span class="info-value">{{ t.authors }}</span>
           </div>
           <div v-if="t.journal" class="info-row">
-            <span class="info-label">{{ t.label }}期刊</span>
+            <span class="info-label">{{ t.label }}{{ containerLabel(meta.doc_type) }}</span>
             <span class="info-value">{{ t.journal }}</span>
           </div>
           <div v-if="t.keywords" class="info-row">
@@ -248,6 +253,10 @@
 
     <!-- 文献相关面板（懒加载，仅登录可见） -->
     <div class="section extras-section" v-if="!isGuest && doc">
+      <details v-if="doc.meta">
+        <summary>完整元数据（JSON）</summary>
+        <pre class="metadata-json">{{ JSON.stringify(doc.meta, null, 2) }}</pre>
+      </details>
       <DocumentMentions :key="doc.id" :doc-id="doc.id" />
       <DocumentPdfInfoPanel :doc-id="doc.id" />
       <DocumentCrossrefPanel :doc-id="doc.id" />
@@ -303,7 +312,8 @@ import InlinePdfViewer from '@/components/InlinePdfViewer.vue'
 import DocumentCrossrefPanel from '@/components/detail/DocumentCrossrefPanel.vue'
 import DocumentCitationPanel from '@/components/detail/DocumentCitationPanel.vue'
 import DocumentTexPanel from '@/components/detail/DocumentTexPanel.vue'
-import type { Document, PublicDocument } from '@/types/document'
+import type { DocumentDetail, PublicDocument } from '@/types/document'
+import { containerLabel, fieldText, metadataFields, nameOf } from '@/utils/metadata'
 
 const route = useRoute()
 const { showError } = useToast()
@@ -313,7 +323,7 @@ const { isMobile } = useResponsive()
 const tokenStore = useTokenStore()
 const router = useRouter()
 
-const doc = ref<Document | null>(null)
+const doc = ref<DocumentDetail | null>(null)
 /** 访客（未登录）拿到的公开信息：只有书目元数据 + 摘要 */
 const publicDoc = ref<PublicDocument | null>(null)
 const notFound = ref(false)
@@ -369,6 +379,19 @@ const meta = computed(() => {
     abstract: d?.abstract || p?.abstract || firstTranslation?.abstract || ''
   }
 })
+
+/** 访客只读公开投影；登录后按类型渲染扩展字段，避免将学校或机构再次标作来源。 */
+const fullMeta = computed(() => isGuest.value ? undefined : doc.value?.meta)
+const extraFields = computed(() => fullMeta.value
+  ? metadataFields(fullMeta.value).filter(row => row.key !== 'container_title' && row.text)
+  : [])
+const sourceText = computed(() => fullMeta.value
+  ? (fullMeta.value.legacy as { source?: string } | undefined)?.source
+  : meta.value.source)
+const authorText = computed(() => fullMeta.value?.authors?.map(person => {
+  const info = [person.orcid, fieldText(person.affiliations)].filter(Boolean).join(' · ')
+  return nameOf(person) + (info ? `（${info}）` : '')
+}).join('; ') || meta.value.authors)
 
 /** 文档类型显示为「中文标签（原始值）」，历史脏值也能看出来 */
 const docTypeText = computed(() => docTypeLabelWithValue(meta.value.doc_type))
@@ -500,6 +523,14 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.metadata-json {
+  max-height: 45vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
 .detail-header {
   margin-bottom: 20px;
 }

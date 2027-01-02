@@ -28,7 +28,7 @@
       </div>
 
       <p v-if="data.source === 'document'" class="source-note">
-        未找到网络元数据记录（arXiv / Crossref），条目由文献元数据生成（缺少卷、期、页码等信息）。
+        引用使用当前保存的文献元数据。若卷、期或页码有误，请在文档管理中核对并修改。
       </p>
 
       <pre class="citation-text">{{ data.content }}</pre>
@@ -72,7 +72,7 @@ const badge = computed(() => {
 
 const fileExt = computed(() => (format.value === 'bibtex' ? '.bib' : '.txt'))
 
-/** 数据来源文案：arXiv / Crossref 记录，或退化为文献元数据 */
+/** 数据来源文案：arXiv / Crossref 记录，或已保存的文献元数据 */
 const sourceLabel = computed(() => {
   switch (data.value?.source) {
     case 'arxiv':

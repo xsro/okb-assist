@@ -41,14 +41,38 @@ journalArticle|book|conferencePaper|thesis|report|preprint|bookSection|webpage|d
 
 只输出一个 JSON 对象，不要解释文字，不要 Markdown 代码块。结构如下：
 {"language": "", "type": "", "title": "", "title_en": "", "year": null, "authors": [], "authors_en": [],
- "abstract": "", "abstract_en": "", "doi": "", "source": "", "journal": "", "journal_en": "",
+ "abstract": "", "abstract_en": "", "doi": "", "journal": "", "journal_en": "",
  "keywords": [], "keywords_en": [], "category": ""}
+
+authors、authors_en、keywords、keywords_en 都是字符串数组。journal 表示载体名称（期刊、论文集或所属书名），不是会议名称。
+不要输出旧字段 source；出版商 publisher、学校 university、机构 institution 必须分开。
+先判断文献类型，再把该类型适用的扩展字段加入上述对象，正文未给出且无法校对时省略，不要杜撰。
+扩展字段默认使用字符串；isbn、issn 用字符串数组；event 用对象，含 name、acronym、location、start_date、end_date。
+{type_fields}
 
 已有元数据（可能为空或包含错误）：
 {metadata}
 
 Markdown 正文（可能被截断）：
 {content}"#;
+
+/// 类型未知时让模型在同一次请求中判断类型并选择字段。
+fn type_fields(kind: &str) -> String {
+    let hints = [
+        ("journalArticle", "publisher, volume, issue, pages, article_number, issn, published"),
+        ("conferencePaper", "event, publisher, pages, isbn, published"),
+        ("thesis", "university, department, discipline, degree, place"),
+        ("book", "publisher, publisher_place, edition, isbn"),
+        ("bookSection", "publisher, publisher_place, edition, isbn, chapter, pages"),
+        ("preprint", "repository, arxiv_id, version"),
+        ("report", "institution, report_number, place"),
+        ("patent", "patent_number, application_number, country, filing_date, publication_date"),
+    ];
+    if let Some((name, fields)) = hints.iter().find(|(name, _)| *name == kind) {
+        return format!("已有类型 {name}，若正确重点核对：{fields}。");
+    }
+    hints.iter().map(|(name, fields)| format!("{name}: {fields}")).collect::<Vec<_>>().join("\n")
+}
 
 /// 元数据抽取参数。
 #[derive(Debug, Clone)]
@@ -93,8 +117,11 @@ pub fn build_extract_prompt(
     content: &str,
     max_input_chars: usize,
 ) -> String {
+    let default_prompt;
     let template = if template.trim().is_empty() {
-        DEFAULT_EXTRACT_PROMPT
+        let kind = existing.and_then(|m| m["type"].as_str()).unwrap_or("");
+        default_prompt = DEFAULT_EXTRACT_PROMPT.replace("{type_fields}", &type_fields(kind));
+        default_prompt.as_str()
     } else {
         template
     };
@@ -1040,6 +1067,19 @@ mod tests {
         assert!(prompt.contains("旧标题"));
         // 纠错规则（正文找不到依据时留空）写在提示词里
         assert!(prompt.contains("留空"));
+    }
+
+    #[test]
+    fn extract_prompt_selects_type_fields_only_for_builtin_template() {
+        let thesis = json!({"type":"thesis"});
+        let prompt = build_extract_prompt("", Some(&thesis), "正文", 100);
+        assert!(prompt.contains("university, department"));
+        assert!(!prompt.contains("volume, issue"));
+        assert!(!prompt.contains("{type_fields}"));
+        let unknown = build_extract_prompt("", None, "正文", 100);
+        assert!(unknown.contains("conferencePaper: event"));
+        assert!(unknown.contains("journalArticle: publisher"));
+        assert_eq!(build_extract_prompt("{content}", Some(&thesis), "正文", 100), "正文");
     }
 
     #[test]

@@ -339,7 +339,7 @@ curl -s -H "Authorization: Bearer okb_..." \
 
 ### `get_document_info` — 文档详细信息
 
-获取文献的完整信息，包括元数据、处理状态、PDF/Markdown 链接。
+获取文献的完整信息，包括元数据、处理状态、PDF/Markdown 链接。`meta` 是完整书目对象，包含结构化 `authors`、`keywords` 数组和各类型特有字段。`meta.container_title` 表示期刊、论文集或章节所属专著；会议、学校、机构和出版商分别查看 `meta.event`、`meta.university`、`meta.institution` 和 `meta.publisher`。列表中的扁平字段仅用于兼容和摘要展示。
 
 **参数：** `id`（int，必填）
 
@@ -627,7 +627,7 @@ curl -s -H "Authorization: Bearer okb_..." \
 }
 ```
 
-`status` 可能为 `created` / `attached` / `skipped` / `replaced`；`doc` 与 `get_document_info` 返回形状一致（含 `detail_url`、`markdown_url` 等）。
+`status` 可能为 `created` / `attached` / `skipped` / `replaced`；`doc` 含 `detail_url`、`markdown_url` 等摘要字段，完整 `meta` 请调用 `get_document_info`。
 
 **重复时的返回（默认 `on_duplicate=error`）：**
 

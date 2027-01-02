@@ -92,12 +92,19 @@ pub fn parse_ieee_csv(input: &str) -> IeeeCsvParseResult {
         let year = parse_year(&cell(year_idx));
         let doi = normalize_doi(&cell(doi_idx)).unwrap_or_default();
         let abstract_text = cell(abstract_idx);
-        let publisher_raw = cell(publisher_idx);
-        let publisher = if publisher_raw.is_empty() {
-            "ieee-csv".to_string()
-        } else {
-            publisher_raw
-        };
+        let publisher = cell(publisher_idx);
+        let mut extra = serde_json::json!({});
+        for (key, header) in [("volume", "Volume"), ("issue", "Issue")] {
+            let value = cell(header_index(headers, &[header]));
+            if !value.is_empty() {
+                extra[key] = value.into();
+            }
+        }
+        let pages = ["Start Page", "End Page"].map(|key| cell(header_index(headers, &[key])))
+            .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+        if !pages.is_empty() {
+            extra["pages"] = pages.into();
+        }
         let identifier = cell(identifier_idx);
         let doc_type = doc_type_from_identifier(&identifier, &journal);
         let url = cell(pdf_link_idx);
@@ -110,6 +117,7 @@ pub fn parse_ieee_csv(input: &str) -> IeeeCsvParseResult {
             None
         } else {
             Some(BibRecord {
+                extra,
                 key: key.clone(),
                 title,
                 authors,
@@ -431,7 +439,7 @@ mod tests {
         let rec2 = parsed.entries[1].record.as_ref().expect("record");
         assert_eq!(rec2.doi, "10.1109/TAC.2026.1");
         assert_eq!(rec2.doc_type, "journalArticle");
-        assert_eq!(rec2.publisher, "ieee-csv");
+        assert!(rec2.publisher.is_empty());
     }
 
     #[test]

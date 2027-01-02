@@ -24,13 +24,7 @@ use crate::routers::documents::{
 };
 use crate::services::grep_search::{grep_search as do_grep, parse_doc_ids, GrepQuery, MatchMode};
 
-/// Document 全部列的 SELECT 语句（列顺序与 `Document` 结构体字段一致）。
-// `year` 必须 CAST：老库里有写成 `''`（TEXT）的年份，按 `Option<i64>` 解码 TEXT 会报
-// `mismatched types`，整条查询取不到任何行（与 documents.rs 的 DOC_COLUMNS 保持一致）。
-const DOC_COLUMNS: &str = "id, filename, file_hash, title, authors, CAST(NULLIF(TRIM(year), '') AS INTEGER) AS year, doi, url, source, journal, \
-     keywords, abstract, category, doc_type, language, i18n, mineru_task_id, fs_synced_at, \
-     qdrant_collection, vector_db_id, created_at, updated_at, \
-     pdf_size, md_size, zip_size, pdf_health, pdf_health_message, uploaded_by";
+use crate::routers::documents::DOC_COLUMNS;
 
 /// 分页 offset 上限（防止恶意大 offset 导致全表扫描）。
 const MAX_OFFSET: i64 = 10000;
@@ -583,11 +577,7 @@ impl McpServer {
     // ── 工具实现 ──
 
     async fn fetch_doc(&self, doc_id: i64) -> Option<Document> {
-        sqlx::query_as::<_, Document>(&format!("SELECT {} FROM documents WHERE id = ?", DOC_COLUMNS))
-            .bind(doc_id)
-            .fetch_optional(self.db.pool())
-            .await
-            .unwrap_or(None)
+        crate::routers::documents::fetch_doc(&self.db, doc_id).await.ok().flatten()
     }
 
     fn format_doc(&self, doc: &Document) -> Value {
@@ -1099,7 +1089,11 @@ impl McpServer {
     async fn tool_get_document_info(&self, args: &Value) -> String {
         let doc_id = args["id"].as_i64().unwrap_or(0);
         match self.fetch_doc(doc_id).await {
-            Some(doc) => Self::pretty(&self.format_doc(&doc)),
+            Some(doc) => {
+                let mut info = self.format_doc(&doc);
+                info["meta"] = crate::services::metadata::public_meta(&doc);
+                Self::pretty(&info)
+            },
             None => Self::err("not_found", &format!("文档 {} 不存在", doc_id)),
         }
     }

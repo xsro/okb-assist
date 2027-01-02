@@ -1,6 +1,7 @@
 import client, { apiGet, apiPost, apiPut, apiDelete, apiUpload } from './client'
 import type {
   Document,
+  DocumentDetail,
   PublicDocument,
   SearchResult,
   SearchResultList,
@@ -61,7 +62,7 @@ export function listDocuments(params: {
 
 /** 文档详情 */
 export function getDocument(id: number) {
-  return apiGet<Document>(`/assist/api/documents/${id}/`)
+  return apiGet<DocumentDetail>(`/assist/api/documents/${id}/`)
 }
 
 /**
@@ -87,9 +88,9 @@ export function resolveDocIdByDoi(doi: string) {
   )
 }
 
-/** 更新文档元数据 */
-export function updateDocument(id: number, data: Partial<Document>) {
-  return apiPut<Document>(`/assist/api/documents/${id}/`, data)
+/** 整体替换必须带草稿基于的版本；不把文件事实或投影提交给后端。 */
+export function updateDocument(id: number, data: Pick<DocumentDetail, 'meta' | 'meta_revision'>) {
+  return apiPut<DocumentDetail>(`/assist/api/documents/${id}/`, data)
 }
 
 /** 删除文档 */
